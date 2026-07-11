@@ -162,23 +162,27 @@ class DragonAVision:
 
         client = OpenAI(api_key=self.api_key, base_url=self.base_url)
 
-        # Text-only review: send just the candidate JSON without images.
-        # Kimi K2.6 will reason before outputting the corrected JSON — that is fine,
-        # extract_json_object already extracts the last JSON object from the full response.
-        # max_tokens is set high (16000) so the model can finish reasoning AND output
-        # the full corrected JSON without being cut off mid-stream.
-        logger.info("Review pass using model=%s for %d frames", self.model, len(frames))
+        # Include high-detail images in the review pass to verify/ground the candidate JSON.
+        logger.info("Review pass using model=%s for %d frames with detail=%s", self.review_model, len(frames), self.detail)
         user_text = DRAGON_A_REVIEW_USER.format(
             count=len(frames),
             indices=[f.stem for f in frames],
             candidate_json=json.dumps(candidate_json, indent=2),
         )
 
+        content = [{"type": "text", "text": user_text}]
+        for f in frames:
+            b64 = self._encode_image(f)
+            content.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": self.detail},
+            })
+
         request_kwargs: dict[str, Any] = {
-            "model": self.model,
+            "model": self.review_model,
             "messages": [
                 {"role": "system", "content": DRAGON_A_REVIEW_SYSTEM},
-                {"role": "user", "content": user_text},
+                {"role": "user", "content": content},
             ],
             "temperature": 0,
             "max_tokens": 16000,

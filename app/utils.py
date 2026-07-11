@@ -128,6 +128,8 @@ def extract_json_object(text: str) -> dict[str, Any]:
     raise ValueError("JSON response must be an object")
 
 
+_REASONING_MAX_DIRECT_LENGTH = 600  # max chars before forcing reasoning-aware extraction
+
 # Reasoning-model preamble patterns — lines that indicate chain-of-thought, not caption output.
 _REASONING_STARTERS = (
     "the user wants",
@@ -136,6 +138,7 @@ _REASONING_STARTERS = (
     "the user is",
     "let me ",
     "i need to",
+    "i don't need",
     "i should",
     "i'll ",
     "i will ",
@@ -175,6 +178,17 @@ _REASONING_STARTERS = (
     "validation issue",
     "style fit",
     "accuracy",
+    "key details",
+    "character traits",
+    "constraints",
+    "possible angles",
+    "draft ideas",
+    "requirements",
+    "persona",
+    "adopting the",
+    "the raw",
+    "analysis",
+    "rewrite",
 )
 
 
@@ -182,34 +196,82 @@ def extract_plain_caption(text: str) -> str:
     """Strip chain-of-thought reasoning and extract the final caption from a response.
 
     Kimi K2.6 (and other reasoning models) often prefix plain-text responses with
-    lengthy chain-of-thought analysis.  The actual caption appears near the end of
-    the response, usually in a distinct paragraph that does not start with reasoning
-    markers.  This function locates and returns that paragraph.
+    lengthy chain-of-thought analysis.  The actual caption is usually either:
+      1. The only content in the response (no reasoning), OR
+      2. Enclosed in double-quotes somewhere in the response (draft captions).
+
+    Strategy:
+    - If the text is short and doesn't start with a reasoning marker, return as-is.
+    - Otherwise, scan for the LAST double-quoted string that ends with sentence
+      punctuation and is at least 20 chars (likely a complete caption sentence).
+    - Fall back to backwards paragraph scan if no quoted candidate is found.
     """
+    import re
     from app.logger import logger
 
     stripped = text.strip()
     if not stripped:
         return stripped
 
-    # Split into non-empty paragraphs separated by blank lines.
+    # Strategy 0: extract content between <<<< and >>>> markers.
+    import re as _re
+    marker_match = _re.search(r'<<<<\s*(.*?)\s*>>>>', stripped, _re.DOTALL)
+    if marker_match:
+        result = marker_match.group(1).strip()
+        if result:
+            logger.info(
+                "Extracted marker-wrapped caption from reasoning response (%d → %d chars)",
+                len(text),
+                len(result),
+            )
+            return result
+
+    # If the full response is short and non-reasoning, return it directly.
+    # Check if ANY line starts with a reasoning marker (model may ramble
+    # mid-response, not just at the start).
+    is_reasoning = False
+    for line in stripped.splitlines():
+        cleaned = line.lower().lstrip()
+        if cleaned and any(cleaned.startswith(m) for m in _REASONING_STARTERS):
+            is_reasoning = True
+            break
+    if not is_reasoning and len(stripped) < _REASONING_MAX_DIRECT_LENGTH:
+        return stripped
+
+    # Strategy 1: find all double-quoted strings, take the last complete-looking one.
+    # A complete caption ends with . ! ? and is at least 20 characters.
+    quoted = re.findall(r'"([^"]{20,})"', stripped)
+    for candidate in reversed(quoted):
+        candidate = candidate.strip()
+        if candidate and candidate[-1] in ".!?":
+            logger.info(
+                "Extracted quoted caption from reasoning response (%d → %d chars)",
+                len(text),
+                len(candidate),
+            )
+            return candidate
+
+    # Strategy 2: backwards paragraph scan — skip paragraphs that look like reasoning.
     paragraphs = [p.strip() for p in stripped.split("\n\n") if p.strip()]
 
     def _looks_like_reasoning(para: str) -> bool:
-        first_line = para.splitlines()[0].lower().strip()
-        return any(first_line.startswith(marker) for marker in _REASONING_STARTERS)
+        first = para.splitlines()[0].lower().strip()
+        return any(first.startswith(marker) for marker in _REASONING_STARTERS)
 
-    # Walk paragraphs from the end; return the first one that doesn't look like reasoning.
     for para in reversed(paragraphs):
         if not _looks_like_reasoning(para):
-            # Strip any leading "Caption:" / numbering / quote marks.
+            # Take the last line of the paragraph and strip surrounding quotes.
             line = para.splitlines()[-1].strip().strip('"').strip("'")
-            if line:
-                if text != para:
-                    logger.info("Stripped reasoning preamble from caption response (%d → %d chars)", len(text), len(line))
+            # Only accept if it looks like a proper sentence (ends with punctuation).
+            if line and line[-1] in ".!?":
+                logger.info(
+                    "Stripped reasoning preamble from caption response (%d → %d chars)",
+                    len(text),
+                    len(line),
+                )
                 return line
 
-    # Fallback: return the last non-empty line of the text.
+    # Strategy 3: last non-empty line.
     for line in reversed(stripped.splitlines()):
         line = line.strip().strip('"').strip("'")
         if line:
