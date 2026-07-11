@@ -14,6 +14,7 @@ class StyleDefinition:
     name: str
     description: str
     character_name: str = ""
+    profile_image: str = ""
     traits: list[str] = field(default_factory=list)
     canned_responses: list[str] = field(default_factory=list)
     personality: str = ""
@@ -21,12 +22,8 @@ class StyleDefinition:
     key_quote: str = ""
 
 
-STYLE_FILE_MAP = {
-    "formal": "formal.md",
-    "sarcastic": "sarcastic.md",
-    "humorous_tech": "humorous_tech.md",
-    "humorous_non_tech": "homorous_non_tech.md",
-}
+PROFILE_IMAGE_EXTENSIONS = {".avif", ".gif", ".jpg", ".jpeg", ".png", ".webp"}
+ANIMATION_IMAGE_EXTENSIONS = PROFILE_IMAGE_EXTENSIONS
 
 
 def parse_dragon_file(file_path: Path) -> dict[str, Any]:
@@ -104,13 +101,22 @@ def parse_dragon_file(file_path: Path) -> dict[str, Any]:
 def _load_styles() -> list[StyleDefinition]:
     styles = []
     parent_dir = Path(__file__).resolve().parent.parent
-    dragons_dir = parent_dir / "docs" / "dragons"
+    dragons_dir = parent_dir / "assets" / "dragons"
 
     for k, v in STYLE_DEFINITIONS.items():
-        filename = STYLE_FILE_MAP.get(k)
         parsed = {}
-        if filename:
-            parsed = parse_dragon_file(dragons_dir / filename)
+        dragon_dir = dragons_dir / k
+        markdown_files = sorted(dragon_dir.glob("*.md"))
+        if markdown_files:
+            parsed = parse_dragon_file(markdown_files[0])
+
+        profile_image = ""
+        profile_dir = dragon_dir / "profile"
+        if profile_dir.exists():
+            for image_path in sorted(profile_dir.iterdir()):
+                if image_path.is_file() and image_path.suffix.lower() in PROFILE_IMAGE_EXTENSIONS:
+                    profile_image = f"/assets/dragons/{k}/profile/{image_path.name}"
+                    break
 
         styles.append(
             StyleDefinition(
@@ -118,6 +124,7 @@ def _load_styles() -> list[StyleDefinition]:
                 name=v["name"],
                 description=parsed.get("description") or v["description"],
                 character_name=parsed.get("character_name") or "",
+                profile_image=profile_image,
                 traits=parsed.get("traits") or [],
                 canned_responses=parsed.get("canned_responses") or [],
                 personality=parsed.get("personality") or "",
@@ -128,11 +135,44 @@ def _load_styles() -> list[StyleDefinition]:
     return styles
 
 
+def _animation_frame_sets(dragon_key: str) -> list[list[str]]:
+    parent_dir = Path(__file__).resolve().parent.parent
+    animations_dir = parent_dir / "assets" / "dragons" / dragon_key / "animations"
+    if not animations_dir.exists():
+        return []
+
+    frame_sets = []
+    for animation_dir in sorted(path for path in animations_dir.iterdir() if path.is_dir()):
+        frames = [
+            f"/assets/dragons/{dragon_key}/animations/{animation_dir.name}/{image_path.name}"
+            for image_path in sorted(animation_dir.iterdir())
+            if image_path.is_file() and image_path.suffix.lower() in ANIMATION_IMAGE_EXTENSIONS
+        ]
+        if frames:
+            frame_sets.append(frames)
+    return frame_sets
+
+
 ALL_STYLES: list[StyleDefinition] = _load_styles()
 
 
 def get_style_names() -> list[str]:
     return [s.key for s in ALL_STYLES]
+
+
+def get_style_profiles() -> list[dict[str, Any]]:
+    return [
+        {
+            "key": style.key,
+            "name": style.name,
+            "description": style.description,
+            "character_name": style.character_name,
+            "profile_image": style.profile_image,
+            "canned_responses": style.canned_responses,
+            "animations": _animation_frame_sets(style.key),
+        }
+        for style in ALL_STYLES
+    ]
 
 
 def get_style_by_key(key: str) -> StyleDefinition | None:
