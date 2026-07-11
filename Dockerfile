@@ -18,7 +18,7 @@ RUN python -m pip install --no-cache-dir --upgrade pip \
 
 COPY app/ /app/app/
 COPY assets/ /app/assets/
-COPY web/ /app/web/
+COPY htdocs/ /app/htdocs/
 
 RUN mkdir -p /input /output /cache /work
 
