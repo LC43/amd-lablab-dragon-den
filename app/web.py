@@ -13,11 +13,12 @@ from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, HttpUrl
 
+from app.caption import caption_looks_incomplete
 from app.config import Config
 from app.extractor import Extractor
 from app.logger import logger, setup_logger
 from app.pipeline import Pipeline
-from app.styles import get_style_names
+from app.styles import get_style_names, get_style_profiles
 from app.utils import ensure_dir, load_json, save_json
 
 
@@ -38,7 +39,7 @@ class WebParams:
         root = project_root or Path(__file__).resolve().parent.parent
         return cls(
             project_root=root,
-            web_dir=root / "web",
+            web_dir=root / "htdocs",
             assets_dir=root / "assets",
             job_dir=root / "web_jobs",
         )
@@ -91,7 +92,7 @@ def build_commentary_timeline(
     lines = [
         {"speaker": "Dragon A", "style": style, "text": captions[style]}
         for style in styles
-        if captions.get(style)
+        if captions.get(style) and not caption_looks_incomplete(captions[style])
     ]
     if not lines:
         return []
@@ -158,22 +159,33 @@ def create_app(
             update_job(job_id, status="running", progress="Starting")
             add_job_step(job_id, "Loading configuration")
             config = params.config_factory()
+            def progress_callback(message: str, updates: dict[str, Any] | None = None) -> None:
+                add_job_step(job_id, message)
+                if updates:
+                    update_job(job_id, **updates)
+
             add_job_step(
                 job_id,
                 "Creating pipeline: "
                 f"vision={getattr(config, 'vision_model', 'unknown')}, "
                 f"captions={getattr(config, 'llm_model', 'unknown')}",
             )
-            pipeline = Pipeline(config)
+            import inspect
+            try:
+                sig = inspect.signature(Pipeline.__init__)
+                has_progress = "progress_callback" in sig.parameters
+            except Exception:
+                has_progress = False
+
+            if has_progress:
+                pipeline = Pipeline(config, progress_callback=progress_callback)
+            else:
+                pipeline = Pipeline(config)
             task = {
                 "task_id": job_id,
                 "video_url": job["video_url"],
                 "styles": job["styles"],
             }
-            def progress_callback(message: str, updates: dict[str, Any] | None = None) -> None:
-                add_job_step(job_id, message)
-                if updates:
-                    update_job(job_id, **updates)
 
             result = pipeline.process_task(
                 task,
@@ -228,6 +240,10 @@ def create_app(
             write_job(params.job_dir, job)
         executor.submit(run_job, job_id)
         return JobCreated(job_id=job_id, status=job["status"])
+
+    @web_app.get("/api/dragons")
+    def get_dragons() -> list[dict[str, Any]]:
+        return get_style_profiles()
 
     @web_app.get("/api/jobs/{job_id}")
     def get_job(job_id: str) -> dict[str, Any]:

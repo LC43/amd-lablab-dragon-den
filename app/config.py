@@ -50,14 +50,14 @@ class Config:
     # Separate text-only model for the review/correction pass.  Must be a
     # fast instruction-tuned model that reliably honours json_object mode
     # (i.e. NOT a reasoning/chain-of-thought model like kimi-k2p6).
-    vision_review_model: str = "accounts/fireworks/models/llama-v3p1-8b-instruct"
+    vision_review_model: str = "accounts/fireworks/models/deepseek-v4-pro"
     vision_detail: str = "low"
 
     validation_enabled: bool = True
     validation_backend: str = "fireworks"
     validation_api_key: Optional[str] = None
     validation_base_url: Optional[str] = None
-    validation_model: str = "accounts/fireworks/models/kimi-k2p6"
+    validation_model: str = "accounts/fireworks/models/deepseek-v4-pro"
     validation_min_score: int = 4
     caption_revision_attempts: int = 1
 
@@ -103,11 +103,7 @@ class Config:
         fireworks_text_model = os.environ.get("FIREWORKS_TEXT_MODEL") or fireworks_model
         fireworks_vision_model = os.environ.get("FIREWORKS_VISION_MODEL") or fireworks_model
         fireworks_review_model = os.environ.get("FIREWORKS_REVIEW_MODEL")
-        fireworks_validation_model = (
-            os.environ.get("FIREWORKS_VALIDATION_MODEL")
-            or fireworks_text_model
-            or fireworks_model
-        )
+        fireworks_validation_model = os.environ.get("FIREWORKS_VALIDATION_MODEL")
 
         if config.llm_backend == "fireworks":
             config.llm_api_key = config.llm_api_key or fireworks_key
@@ -124,7 +120,8 @@ class Config:
         if config.validation_backend == "fireworks":
             config.validation_api_key = config.validation_api_key or fireworks_key
             config.validation_base_url = config.validation_base_url or fireworks_base_url
-            config.validation_model = fireworks_validation_model or config.validation_model
+            if fireworks_validation_model:
+                config.validation_model = fireworks_validation_model
 
         return config
 

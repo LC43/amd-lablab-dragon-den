@@ -4,7 +4,7 @@ import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable, Optional
 
 from app.cache import DiskCache
 from app.caption import DragonBCaptionGenerator
@@ -21,7 +21,11 @@ from app.whisper import AudioTranscriber
 
 
 class Pipeline:
-    def __init__(self, config: Config):
+    def __init__(
+        self,
+        config: Config,
+        progress_callback: Optional[Callable[..., None]] = None,
+    ):
         self.config = config
         self.cache = DiskCache(config.cache_dir, enabled=config.enable_caching)
         self.downloader = Downloader(
@@ -53,6 +57,7 @@ class Pipeline:
                 base_url=config.validation_base_url,
                 model=config.validation_model,
                 min_score=config.validation_min_score,
+                progress_callback=progress_callback,
             )
         self.caption_gen = DragonBCaptionGenerator(
             backend=config.llm_backend,
@@ -174,7 +179,7 @@ class Pipeline:
         step("Visual and audio observations merged", updates={"canonical": canonical})
 
         step("Generating styled captions")
-        captions = self.caption_gen.generate_all(canonical, requested_styles)
+        captions = self.caption_gen.generate_all(canonical, requested_styles, progress=step)
         step(f"Generated {len(captions)} caption(s)")
 
         elapsed = time.time() - start_time
