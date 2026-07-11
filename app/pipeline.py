@@ -1,0 +1,235 @@
+from __future__ import annotations
+
+import json
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Callable
+
+from app.cache import DiskCache
+from app.caption import DragonBCaptionGenerator
+from app.config import Config
+from app.downloader import Downloader
+from app.extractor import Extractor
+from app.logger import logger
+from app.merger import merge_observations
+from app.sampler import adaptive_sample
+from app.scenes import detect_scenes_histogram
+from app.validator import CaptionValidator
+from app.vision import DragonAVision
+from app.whisper import AudioTranscriber
+
+
+class Pipeline:
+    def __init__(self, config: Config):
+        self.config = config
+        self.cache = DiskCache(config.cache_dir, enabled=config.enable_caching)
+        self.downloader = Downloader(
+            config.cache_dir,
+            retries=config.download_retries,
+            timeout=config.download_timeout,
+        )
+        self.extractor = Extractor(config.work_dir)
+        self.vision = DragonAVision(
+            backend=config.vision_backend,
+            api_key=config.vision_api_key,
+            base_url=config.vision_base_url,
+            model=config.vision_model,
+            review_model=config.vision_review_model,
+            cache=self.cache,
+            detail=config.vision_detail,
+        )
+        self.transcriber = AudioTranscriber(
+            model_name=config.whisper_model,
+            device=config.whisper_device,
+            compute_type=config.whisper_compute_type,
+            cache=self.cache,
+        )
+        validator = None
+        if config.validation_enabled:
+            validator = CaptionValidator(
+                backend=config.validation_backend,
+                api_key=config.validation_api_key,
+                base_url=config.validation_base_url,
+                model=config.validation_model,
+                min_score=config.validation_min_score,
+            )
+        self.caption_gen = DragonBCaptionGenerator(
+            backend=config.llm_backend,
+            api_key=config.llm_api_key,
+            base_url=config.llm_base_url,
+            model=config.llm_model,
+            validator=validator,
+            revision_attempts=config.caption_revision_attempts,
+        )
+
+    def process_task(
+        self,
+        task: dict,
+        progress: Callable[..., None] | None = None,
+    ) -> dict:
+        video_url = task.get("video_url", task.get("url", ""))
+        task_id = task.get("task_id", task.get("id", video_url[:40]))
+        requested_styles = task.get("styles")
+        logger.info("Processing task %s", task_id)
+
+        def step(message: str, updates: dict[str, Any] | None = None) -> None:
+            logger.info("Task %s step: %s", task_id, message)
+            if progress:
+                import inspect
+                try:
+                    params = list(inspect.signature(progress).parameters.values())
+                    has_two = len(params) >= 2 or any(p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for p in params)
+                except Exception:
+                    has_two = False
+                if has_two:
+                    progress(message, updates)
+                else:
+                    progress(message)
+
+        cache_key = f"task_result_{self.cache_key_for_task(task)}"
+        cached = self.cache.get_json(cache_key)
+        if cached is not None:
+            step("Using cached caption result")
+            return cached
+
+        start_time = time.time()
+
+        step("Downloading video")
+        video_path = self.downloader.download(video_url)
+        step(f"Video ready: {video_path.name}")
+
+        def extract_frames():
+            step("Extracting video frames")
+            return self.extractor.extract_frames(
+                video_path,
+                self.config.work_dir / "frames" / Path(video_path).stem,
+                fps=self.config.fps,
+                max_frames=self.config.max_frames,
+                scale=self.config.frame_scale,
+                qscale=self.config.frame_quality,
+            )
+
+        def extract_audio():
+            try:
+                step("Extracting audio track")
+                return self.extractor.extract_audio(video_path)
+            except Exception as e:
+                logger.warning("Audio extraction failed: %s", e)
+                step("Audio extraction skipped or failed")
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            frame_future = pool.submit(extract_frames)
+            audio_future = pool.submit(extract_audio)
+            frames = frame_future.result()
+            audio_path = audio_future.result()
+        step(f"Extracted {len(frames)} frame(s)")
+
+        step("Detecting scene changes")
+        scene_indices = detect_scenes_histogram(frames, self.config.scene_threshold)
+        step(f"Detected {len(scene_indices)} scene marker(s)")
+
+        step("Selecting representative frames")
+        sampled_frames = adaptive_sample(
+            frames,
+            scene_indices,
+            self.config.max_vision_frames,
+        )
+        frame_urls = [f"/work/frames/{Path(video_path).stem}/{f.name}" for f in sampled_frames]
+        step(f"Selected {len(sampled_frames)} frame(s) for vision", updates={"frames": frame_urls})
+
+        frames_per_batch = self.config.vision_batch_size
+        frame_groups = [
+            sampled_frames[i:i + frames_per_batch]
+            for i in range(0, len(sampled_frames), frames_per_batch)
+        ]
+
+        # Run vision analysis and audio transcription in parallel
+        step(f"Running vision analysis in {len(frame_groups)} batch(es)")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            vision_future = pool.submit(self.vision.analyze_frames_batch, frame_groups)
+            
+            def transcribe_task():
+                if not audio_path:
+                    return ""
+                try:
+                    step("Transcribing audio")
+                    audio_result = self.transcriber.transcribe(audio_path)
+                    step("Audio transcription complete")
+                    return audio_result.get("full_text", "")
+                except Exception as e:
+                    logger.warning("Transcription failed: %s", e)
+                    step("Audio transcription skipped or failed")
+                    return ""
+            
+            audio_future = pool.submit(transcribe_task)
+            
+            vision_results = vision_future.result()
+            transcript = audio_future.result()
+
+        step(f"Vision returned {len(vision_results)} result(s)")
+        step("Merging visual and audio observations")
+        canonical = merge_observations(vision_results, transcript)
+        step("Visual and audio observations merged", updates={"canonical": canonical})
+
+        step("Generating styled captions")
+        captions = self.caption_gen.generate_all(canonical, requested_styles)
+        step(f"Generated {len(captions)} caption(s)")
+
+        elapsed = time.time() - start_time
+        result = {
+            "task_id": task_id,
+            "captions": captions,
+            "canonical": canonical,
+            "frames": [f"/work/frames/{Path(video_path).stem}/{f.name}" for f in sampled_frames],
+        }
+
+        self.cache.set_json(cache_key, result)
+        logger.info("Task %s complete in %.1fs", task_id, elapsed)
+        return result
+
+    def cache_key_for_task(self, task: dict) -> str:
+        payload = {
+            "task_id": task.get("task_id", task.get("id", "")),
+            "video_url": task.get("video_url", task.get("url", "")),
+            "styles": task.get("styles", []),
+            "vision_model": self.config.vision_model,
+            "llm_model": self.config.llm_model,
+            "validation_model": self.config.validation_model if self.config.validation_enabled else "",
+            "max_vision_frames": self.config.max_vision_frames,
+        }
+        import hashlib
+
+        encoded = json.dumps(payload, sort_keys=True)
+        return hashlib.sha256(encoded.encode()).hexdigest()[:16]
+
+    def run(self, tasks: list[dict]) -> list[dict]:
+        results = []
+        for task in tasks:
+            try:
+                result = self.process_task(task)
+                results.append(result)
+            except Exception as e:
+                logger.error("Task failed: %s", e)
+                task_id = task.get("task_id", task.get("id", "unknown"))
+                styles = task.get("styles") or [
+                    "formal",
+                    "sarcastic",
+                    "humorous_tech",
+                    "humorous_non_tech",
+                ]
+                results.append({
+                    "task_id": task_id,
+                    "captions": self._fallback_captions(styles),
+                })
+        return results
+
+    def _fallback_captions(self, styles: list[str]) -> dict[str, str]:
+        messages = {
+            "formal": "This video clip could not be processed into a reliable caption.",
+            "sarcastic": "The video apparently chose mystery over cooperation.",
+            "humorous_tech": "The caption pipeline hit an exception before shipping a usable build.",
+            "humorous_non_tech": "This clip refused to play along, so the caption took a rain check.",
+        }
+        return {style: messages.get(style, messages["formal"]) for style in styles}
