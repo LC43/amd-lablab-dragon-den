@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any, Optional
+import random
+import re
+from typing import Any, Callable, Optional
 
 from app.logger import logger
 from app.prompts import DRAGON_B_SYSTEM_TEMPLATE
@@ -13,6 +15,37 @@ from app.validator import CaptionValidator
 
 class EmptyCaptionError(RuntimeError):
     pass
+
+
+def caption_looks_incomplete(caption: str) -> bool:
+    stripped = caption.strip()
+    if not stripped:
+        return True
+    if not re.search(r"[A-Za-z0-9]", stripped):
+        return True
+    if sum(1 for c in stripped if c.isalnum()) < 8:
+        return True
+    if stripped[-1] not in ".!?":
+        return True
+    trailing_words = {
+        "a",
+        "an",
+        "and",
+        "as",
+        "at",
+        "by",
+        "for",
+        "from",
+        "in",
+        "of",
+        "on",
+        "the",
+        "to",
+        "while",
+        "with",
+    }
+    last_word = stripped.rstrip(".!?").split()[-1].lower()
+    return last_word in trailing_words
 
 
 class DragonBCaptionGenerator:
@@ -36,12 +69,13 @@ class DragonBCaptionGenerator:
         self,
         canonical: dict[str, Any],
         requested_styles: Optional[list[str]] = None,
+        progress: Optional[Callable[..., None]] = None,
     ) -> dict[str, str]:
         styles = self._resolve_styles(requested_styles)
         from concurrent.futures import ThreadPoolExecutor
 
         def process_style(style):
-            caption = self._generate_with_validation(canonical, style)
+            caption = self._generate_with_validation(canonical, style, progress=progress)
             return style.key, caption
 
         with ThreadPoolExecutor(max_workers=len(styles)) as executor:
@@ -69,25 +103,22 @@ class DragonBCaptionGenerator:
         self,
         canonical: dict[str, Any],
         style: StyleDefinition,
+        progress: Optional[Callable[..., None]] = None,
     ) -> str:
-        try:
-            caption = self._generate(canonical, style)
-            if self._caption_looks_incomplete(caption):
-                logger.warning("Generated %s caption looks incomplete; retrying", style.key)
-                raise EmptyCaptionError("Caption looked incomplete")
-        except EmptyCaptionError:
-            logger.warning("Retrying empty %s caption response with stricter prompt", style.key)
-            try:
-                caption = self._generate_retry(canonical, style)
-                if self._caption_looks_incomplete(caption):
-                    logger.warning("Retry for %s still looks incomplete", style.key)
-                    raise EmptyCaptionError("Caption retry looked incomplete")
-            except EmptyCaptionError:
-                logger.warning("Using local fallback for %s caption after empty model response", style.key)
-                caption = self._fallback_caption(canonical, style)
+        dragon_name = style.character_name or style.name
+        if progress:
+            progress(f"[{dragon_name}] Generating initial commentary response...")
+
+        caption = self._generate_valid_caption(canonical, style, progress=progress)
 
         if self.validator is None:
+            if progress:
+                progress(f"[{dragon_name}] Generated: \"{caption}\" (no validator configured)")
             return caption
+
+        if progress:
+            progress(f"[{dragon_name}] Generated candidate: \"{caption}\"")
+            progress(f"[{dragon_name}] Running validation...")
 
         judge = self.validator.judge(canonical, style, caption)
         logger.info(
@@ -99,36 +130,179 @@ class DragonBCaptionGenerator:
             judge.source,
         )
         if judge.passes(self.validator.min_score):
+            if progress:
+                progress(f"[{dragon_name}] Validation passed (style={judge.style_fit}, accuracy={judge.accuracy}, specificity={judge.specificity})")
             return caption
 
+        if progress:
+            progress(f"[{dragon_name}] Validation failed: {judge.issue or 'low score'} (style={judge.style_fit}, accuracy={judge.accuracy}, specificity={judge.specificity})")
+            if ALL_STYLES:
+                commenter_style = random.choice(ALL_STYLES)
+                commenter_dragon_name = commenter_style.character_name or commenter_style.name
+                comment = self._generate_failure_comment(
+                    failed_dragon_name=dragon_name,
+                    failed_style_name=style.name,
+                    issue=judge.issue or 'low score',
+                    commenter_style=commenter_style,
+                )
+                if comment:
+                    progress(f"[{commenter_dragon_name}] {comment}")
+
         revised = caption
-        for attempt in range(self.revision_attempts):
-            logger.info(
-                "Revising %s caption after validation issue: %s",
-                style.key,
-                judge.issue or "low score",
-            )
+        attempt = 0
+        while attempt < self.revision_attempts:
+            attempt += 1
+            msg = f"[{dragon_name}] Revising caption (attempt {attempt}) due to: {judge.issue or 'low score'}"
+            logger.info(msg)
+            if progress:
+                progress(msg)
             try:
                 revised = self._revise(canonical, style, revised, judge.issue)
             except EmptyCaptionError:
-                logger.warning("Revision for %s returned empty content; keeping prior caption", style.key)
-                break
+                msg = f"[{dragon_name}] Revision returned empty content; requesting a fresh reaction"
+                logger.warning(msg)
+                if progress:
+                    progress(msg)
+                revised = self._generate_valid_caption(canonical, style, use_initial=False, progress=progress)
             if self._caption_looks_incomplete(revised):
-                logger.warning("Revision for %s looked incomplete; keeping prior caption", style.key)
-                break
+                msg = f"[{dragon_name}] Revision looked incomplete; requesting a fresh reaction"
+                logger.warning(msg)
+                if progress:
+                    progress(msg)
+                revised = self._generate_valid_caption(canonical, style, use_initial=False, progress=progress)
+
+            if progress:
+                progress(f"[{dragon_name}] Revised candidate: \"{revised}\"")
+                progress(f"[{dragon_name}] Running validation on revised candidate...")
             judge = self.validator.judge(canonical, style, revised)
             if judge.passes(self.validator.min_score):
+                if progress:
+                    progress(f"[{dragon_name}] Revision validation passed (style={judge.style_fit}, accuracy={judge.accuracy}, specificity={judge.specificity})")
                 return revised
             logger.info(
                 "Revision %d for %s still weak: style=%d accuracy=%d specificity=%d",
-                attempt + 1,
+                attempt,
                 style.key,
                 judge.style_fit,
                 judge.accuracy,
                 judge.specificity,
             )
+            if progress:
+                progress(f"[{dragon_name}] Revised caption still failed: {judge.issue or 'low score'} (style={judge.style_fit}, accuracy={judge.accuracy}, specificity={judge.specificity})")
+                if ALL_STYLES:
+                    commenter_style = random.choice(ALL_STYLES)
+                    commenter_dragon_name = commenter_style.character_name or commenter_style.name
+                    comment = self._generate_failure_comment(
+                        failed_dragon_name=dragon_name,
+                        failed_style_name=style.name,
+                        issue=judge.issue or 'low score',
+                        commenter_style=commenter_style,
+                    )
+                    if comment:
+                        progress(f"[{commenter_dragon_name}] {comment}")
 
+        if progress:
+            progress(f"[{dragon_name}] Exhausted revision attempts; returning last revision.")
         return revised or caption
+
+    def _generate_failure_comment(
+        self,
+        failed_dragon_name: str,
+        failed_style_name: str,
+        issue: str,
+        commenter_style: StyleDefinition,
+    ) -> str:
+        commenter_name = commenter_style.character_name or commenter_style.name
+
+        system_prompt = (
+            f"You are the dragon {commenter_name}.\n"
+            f"Personality: {commenter_style.personality}\n"
+            f"Traits: {', '.join(commenter_style.traits)}\n"
+            f"Signature Style: {', '.join(commenter_style.signature_style)}\n"
+            f"Key Quote: {commenter_style.key_quote}\n\n"
+            f"You are watching a caption generated by another dragon ({failed_dragon_name}) fail validation.\n"
+            f"The style of the failed caption was: {failed_style_name}.\n"
+            f"The caption failed validation because of this issue: \"{issue}\".\n\n"
+            "Write a very short, quick, single-sentence reaction (under 15 words) in character commenting on the failure or the reason it failed.\n"
+            "Be witty, funny, sarcastic, or analytical depending on your persona.\n"
+            "Do NOT write any introduction, greetings, JSON, markdown, or metadata. Output ONLY the raw character dialogue."
+        )
+        user_prompt = "React to this caption validation failure."
+
+        try:
+            if self.backend in ("openai", "fireworks"):
+                comment = self._call_openai_compatible(
+                    system_prompt,
+                    user_prompt,
+                    temperature=1.0,
+                    max_tokens=560,
+                )
+            elif self.backend == "ollama":
+                comment = self._call_ollama(
+                    system_prompt,
+                    user_prompt,
+                    temperature=1.0,
+                )
+            else:
+                comment = ""
+
+            comment = comment.strip().strip('"\'')
+        except Exception as e:
+            logger.warning("Failed to generate dragon failure comment: %s", e)
+            comment = ""
+
+        if not comment and commenter_style.canned_responses:
+            comment = random.choice(commenter_style.canned_responses).strip().strip('"\'')
+
+        return comment
+
+    def _generate_valid_caption(
+        self,
+        canonical: dict[str, Any],
+        style: StyleDefinition,
+        use_initial: bool = True,
+        progress: Optional[Callable[..., None]] = None,
+    ) -> str:
+        dragon_name = style.character_name or style.name
+        if use_initial:
+            try:
+                caption = self._generate(canonical, style)
+                if not self._caption_looks_incomplete(caption):
+                    return caption
+                msg = f"[{dragon_name}] Generated response looks incomplete; retrying..."
+                logger.warning(msg)
+                if progress:
+                    progress(msg)
+            except EmptyCaptionError:
+                msg = f"[{dragon_name}] Generated response was empty; retrying..."
+                logger.warning(msg)
+                if progress:
+                    progress(msg)
+
+        max_retries = 10
+        attempt = 0
+        while attempt < max_retries:
+            attempt += 1
+            try:
+                caption = self._generate_retry(canonical, style)
+            except EmptyCaptionError:
+                msg = f"[{dragon_name}] Retry attempt {attempt} returned empty response"
+                logger.warning(msg)
+                if progress:
+                    progress(msg)
+                continue
+            if not self._caption_looks_incomplete(caption):
+                return caption
+            msg = f"[{dragon_name}] Retry attempt {attempt} still looked incomplete"
+            logger.warning(msg)
+            if progress:
+                progress(msg)
+
+        msg = f"[{dragon_name}] Exhausted {max_retries} retry attempts; using fallback caption."
+        logger.warning(msg)
+        if progress:
+            progress(msg)
+        return self._fallback_caption(canonical, style)
 
     def _get_system_prompt(self, style: StyleDefinition) -> str:
         if style.character_name:
@@ -171,33 +345,32 @@ class DragonBCaptionGenerator:
         )
 
         if self.backend in ("openai", "fireworks"):
-            return self._call_openai_compatible(system_prompt, user_prompt)
+            return self._call_openai_compatible(system_prompt, user_prompt, temperature=1.0)
         elif self.backend == "ollama":
-            return self._call_ollama(system_prompt, user_prompt)
+            return self._call_ollama(system_prompt, user_prompt, temperature=1.0)
         else:
             raise ValueError(f"Unknown backend: {self.backend}")
 
     def _generate_retry(self, canonical: dict[str, Any], style: StyleDefinition) -> str:
-        system_prompt = (
-            "You write short video captions. Return exactly one non-empty caption sentence. "
-            "Do not return JSON, markdown, labels, analysis, or an empty message."
-        )
+        system_prompt = self._get_system_prompt(style)
         user_prompt = (
-            f"Style: {style.name} - {style.description}\n"
+            "The previous response was invalid, empty, too short, or failed validation.\n"
+            "Write a replacement reaction for this same dragon/persona.\n"
             "Use only these facts:\n"
             f"{json.dumps(canonical, ensure_ascii=False)}\n\n"
-            "Write one concise caption now."
+            "Return exactly one non-empty caption sentence in the required tone/style. "
+            "Do not return JSON, markdown, labels, analysis, symbols only, or an empty message."
         )
 
         if self.backend in ("openai", "fireworks"):
             return self._call_openai_compatible(
                 system_prompt,
                 user_prompt,
-                temperature=0.1,
+                temperature=1.0,
                 max_tokens=1024 if self.backend == "fireworks" else 240,
             )
         if self.backend == "ollama":
-            return self._call_ollama(system_prompt, user_prompt)
+            return self._call_ollama(system_prompt, user_prompt, temperature=1.0)
         raise ValueError(f"Unknown backend: {self.backend}")
 
     def _revise(
@@ -217,9 +390,9 @@ class DragonBCaptionGenerator:
         )
 
         if self.backend in ("openai", "fireworks"):
-            return self._call_openai_compatible(system_prompt, user_prompt, temperature=0.1)
+            return self._call_openai_compatible(system_prompt, user_prompt, temperature=1.0)
         if self.backend == "ollama":
-            return self._call_ollama(system_prompt, user_prompt)
+            return self._call_ollama(system_prompt, user_prompt, temperature=1.0)
         raise ValueError(f"Unknown backend: {self.backend}")
 
     def _call_openai(self, system: str, user: str) -> str:
@@ -229,7 +402,7 @@ class DragonBCaptionGenerator:
         self,
         system: str,
         user: str,
-        temperature: float = 0.1,
+        temperature: float = 1.0,
         max_tokens: int | None = None,
     ) -> str:
         from openai import OpenAI
@@ -258,30 +431,7 @@ class DragonBCaptionGenerator:
         return extract_plain_caption(content)
 
     def _caption_looks_incomplete(self, caption: str) -> bool:
-        stripped = caption.strip()
-        if not stripped:
-            return True
-        if stripped[-1] not in ".!?":
-            return True
-        trailing_words = {
-            "a",
-            "an",
-            "and",
-            "as",
-            "at",
-            "by",
-            "for",
-            "from",
-            "in",
-            "of",
-            "on",
-            "the",
-            "to",
-            "while",
-            "with",
-        }
-        last_word = stripped.rstrip(".!?").split()[-1].lower()
-        return last_word in trailing_words
+        return caption_looks_incomplete(caption)
 
     def _fallback_caption(self, canonical: dict[str, Any], style: StyleDefinition) -> str:
         subjects = [s.get("name", "") for s in canonical.get("subjects", []) if s.get("name")]
@@ -327,7 +477,7 @@ class DragonBCaptionGenerator:
             return os.environ.get("FIREWORKS_BASE_URL", "https://api.fireworks.ai/inference/v1")
         return None
 
-    def _call_ollama(self, system: str, user: str) -> str:
+    def _call_ollama(self, system: str, user: str, temperature: float = 1.0) -> str:
         import httpx
 
         base = self.base_url or os.environ.get("OLLAMA_HOST", "http://localhost:11434")
@@ -340,7 +490,7 @@ class DragonBCaptionGenerator:
                 {"role": "user", "content": user},
             ],
             "stream": False,
-            "options": {"temperature": 0.1},
+            "options": {"temperature": temperature},
         }
 
         resp = httpx.post(url, json=payload, timeout=60)
