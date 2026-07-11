@@ -13,7 +13,7 @@ The application processes video files into styled, timed commentary using a mult
 4. **Dragon A (Vision/Observation Analyst)**: Examines frames to extract canonical JSON observations (subjects, actions, objects, events, camera movement, and OCR text).
 5. **Audio Transcriber (Whisper)**: Extracts speech text from the audio track.
 6. **Merger**: Combines Dragon A observations and Whisper audio transcripts into a single unified JSON model.
-7. **Dragon B (Caption Generator)**: Transforms the canonical JSON summary into various target styles (e.g. `formal`, `sarcastic`, `humorous_tech`, `humorous_non_tech`), verifying quality via a critic/validation loop.
+7. **Dragon B (Caption Generator)**: Transforms the canonical JSON summary into various target styles (e.g. `formal`, `sarcastic`, `humorous_tech`, `humorous_non_tech`), verifying quality via a critic/validation loop. Dragon personas are loaded from `assets/dragons/<style>/*.md`.
 
 ---
 
@@ -56,15 +56,26 @@ To avoid redundant API calls and manage previously cached raw vision results, we
 ## 4. Web UI Tabbed Interface
 
 To support inspection and verification, the Local Web UI includes a clean, tabbed stage layout:
-* **Commentary Player Tab**: Displays the interactive video player with live, timed dragon commentary overlays and sprites.
+* **Commentary Player Tab**: Displays the interactive video player with selected dragons stacked in the bottom-left corner and live, timed commentary in a livestream chat overlay.
 * **Frames Tab**: Automatically enabled on completion. Displays a visual grid of the high-detail representative frames selected for VLM analysis. Clicking a frame opens a fullscreen overlay lightbox.
 * **Analysis Facts Tab**: Automatically enabled on completion. Displays a pretty-printed view of the unified `canonical` JSON facts generated from the video frames and audio transcript.
 
 The FastAPI server mounts and exposes the `work/` folder as a static files mount (`/work`) to dynamically serve extracted frame files to the browser.
 
+Dragon UI metadata is exposed through `/api/dragons`. The endpoint reads the loaded style/persona definitions and returns each dragon's key, style name, character name, description, and 250x250 profile image path from `assets/dragons/<style>/profile/`.
+
 ---
 
-## 5. Frame Resolution Enhancements
+## 5. Dragon Asset Layout
+
+Each dragon is stored under `assets/dragons/<style>/`:
+* `*.md`: Persona prompt data parsed by `app.styles`.
+* `profile/`: 250x250 PNG profile image used in the dragon selector, stack, caption cards, and livestream chat avatars.
+* `animations/`: Animation frames reserved for animated dragon states.
+
+---
+
+## 6. Frame Resolution Enhancements
 
 To optimize OCR text extraction and frontend visual clarity, the resolution of extracted video frame screenshots has been upgraded:
 * **Custom scale configurable**: Added `frame_scale` setting to the pipeline configuration (`1280:-2` by default, scaling the width to 1280px and auto-scaling height).
@@ -72,7 +83,7 @@ To optimize OCR text extraction and frontend visual clarity, the resolution of e
 
 ---
 
-## 6. Modified & Added Files
+## 7. Modified & Added Files
 
 * **[config.py](file:///work/projects/8.SideProjects/ai-amd/app/config.py)**:
   * Added `frame_scale` string setting to the configuration schema.
@@ -88,12 +99,14 @@ To optimize OCR text extraction and frontend visual clarity, the resolution of e
   * Added `_apply_cross_batch_ocr_check` and integrated it at the end of `analyze_frames_batch`.
 * **[web.py](file:///work/projects/8.SideProjects/ai-amd/app/web.py)**:
   * Mounted the static `/work` directory to expose frame images.
+  * Added `/api/dragons` to expose dragon profile metadata from `assets/dragons`.
   * Stored `canonical` and `frames` inside the persistent job objects on completion.
-* **[index.html](file:///work/projects/8.SideProjects/ai-amd/web/index.html)**:
-  * Integrated tab list navigation (`Commentary Player`, `Frames`, `Analysis Facts`) and modal lightbox container.
-* **[app.js](file:///work/projects/8.SideProjects/ai-amd/web/app.js)**:
-  * Implemented tab routing logic, frame grid rendering, JSON pretty printing, and zoom lightbox interactions.
-* **[styles.css](file:///work/projects/8.SideProjects/ai-amd/web/styles.css)**:
-  * Added styling for tab buttons, transitions, active underlines, frame cards, hover expansions, code block scrolling, and lightbox modal layout.
+* **[styles.py](file:///work/projects/8.SideProjects/ai-amd/app/styles.py)**:
+  * Loads dragon persona markdown and profile image paths from `assets/dragons/<style>/`.
+* **[index.html](file:///work/projects/8.SideProjects/ai-amd/htdocs/index.html)**:
+  * Integrated tab list navigation (`Commentary Player`, `Frames`, `Analysis Facts`), generated dragon selector container, and modal lightbox container.
+* **[app.js](file:///work/projects/8.SideProjects/ai-amd/htdocs/app.js)**:
+  * Implemented tab routing logic, dragon metadata loading, frame grid rendering, JSON pretty printing, livestream chat, and zoom lightbox interactions.
+* **[styles.css](file:///work/projects/8.SideProjects/ai-amd/htdocs/styles.css)**:
+  * Added styling for tab buttons, dragon selector cards, stacked dragons, livestream chat, frame cards, code block scrolling, and lightbox modal layout.
 * **[test_dragon_boundary.py](file:///work/projects/8.SideProjects/ai-amd/tests/test_dragon_boundary.py)**: Added 7 unit tests covering dual-pass analysis, raw cache migrations, deterministic cross-batch OCR checks, JSON repair fallback, and dynamic/native frame scaling.
-
