@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 
 from app.caption import DragonBCaptionGenerator, EmptyCaptionError
-from app.styles import get_style_by_key
+from app.styles import get_style_by_key, ALL_STYLES
 from app.validator import ValidationResult
 
 
@@ -55,12 +55,16 @@ class EmptyThenRetryCaptionGenerator(DragonBCaptionGenerator):
 class EmptyThenFallbackCaptionGenerator(DragonBCaptionGenerator):
     def __init__(self):
         super().__init__(backend="fireworks", api_key="test", validator=None)
+        self.retry_calls = 0
 
     def _generate(self, canonical, style):
         raise EmptyCaptionError("empty")
 
     def _generate_retry(self, canonical, style):
-        raise EmptyCaptionError("empty again")
+        self.retry_calls += 1
+        if self.retry_calls < 3:
+            raise EmptyCaptionError("empty again")
+        return "A complete caption."
 
 
 class IncompleteThenRetryCaptionGenerator(DragonBCaptionGenerator):
@@ -72,6 +76,54 @@ class IncompleteThenRetryCaptionGenerator(DragonBCaptionGenerator):
 
     def _generate_retry(self, canonical, style):
         return "A complete caption."
+
+
+class SymbolOnlyThenRetryCaptionGenerator(DragonBCaptionGenerator):
+    def __init__(self):
+        super().__init__(backend="fireworks", api_key="test", validator=None)
+
+    def _generate(self, canonical, style):
+        return "-."
+
+    def _generate_retry(self, canonical, style):
+        return "A complete caption."
+
+
+class SymbolOnlyThenSecondRetryCaptionGenerator(DragonBCaptionGenerator):
+    def __init__(self):
+        super().__init__(backend="fireworks", api_key="test", validator=None)
+        self.retry_calls = 0
+
+    def _generate(self, canonical, style):
+        return "-."
+
+    def _generate_retry(self, canonical, style):
+        self.retry_calls += 1
+        if self.retry_calls == 1:
+            return "-."
+        return "A complete caption."
+
+
+class InvalidRevisionThenReplacementCaptionGenerator(FakeCaptionGenerator):
+    def _revise(self, canonical, style, caption, issue):
+        self.revision_calls += 1
+        return "-."
+
+    def _generate_retry(self, canonical, style):
+        return "A replacement caption in the requested style."
+
+
+class CommentingFakeCaptionGenerator(FakeCaptionGenerator):
+    def __init__(self, validator=None, comment_response=""):
+        super().__init__(validator=validator, revision_attempts=1)
+        self.comment_response = comment_response
+        self.comment_calls = 0
+
+    def _call_openai_compatible(self, system, user, temperature=1.0, max_tokens=None):
+        self.comment_calls += 1
+        if self.comment_response:
+            return self.comment_response
+        raise Exception("Simulated LLM error")
 
 
 class ValidationLoopTests(unittest.TestCase):
@@ -104,17 +156,25 @@ class ValidationLoopTests(unittest.TestCase):
             ],
         )
 
-    def test_returns_latest_revision_when_validation_never_passes(self):
+    def test_keeps_revising_when_validation_fails(self):
         validator = FakeValidator([
             ValidationResult(2, 4, 4, "missing tech reference"),
             ValidationResult(3, 4, 4, "still weak"),
         ])
         generator = FakeCaptionGenerator(validator=validator, revision_attempts=1)
 
-        caption = generator._generate_with_validation({}, get_style_by_key("humorous_tech"))
+        generator.revision_attempts = 2
+        caption = generator._generate_with_validation(
+            {
+                "subjects": [{"name": "cat"}],
+                "actions": [{"action": "sits near a server rack"}],
+                "environment": {"setting": "a lab"},
+            },
+            get_style_by_key("humorous_tech"),
+        )
 
         self.assertEqual(caption, "A cat sits in the garden like a tiny server monitor.")
-        self.assertEqual(generator.revision_calls, 1)
+        self.assertEqual(generator.revision_calls, 2)
 
     def test_generates_only_requested_styles(self):
         generator = FakeCaptionGenerator(validator=None, revision_attempts=0)
@@ -138,7 +198,44 @@ class ValidationLoopTests(unittest.TestCase):
 
         self.assertEqual(caption, "A complete caption.")
 
-    def test_uses_local_fallback_when_caption_retry_is_empty(self):
+    def test_retries_symbol_only_caption_response(self):
+        generator = SymbolOnlyThenRetryCaptionGenerator()
+
+        caption = generator._generate_with_validation({}, get_style_by_key("formal"))
+
+        self.assertEqual(caption, "A complete caption.")
+
+    def test_retries_symbol_only_caption_response_more_than_once(self):
+        generator = SymbolOnlyThenSecondRetryCaptionGenerator()
+
+        caption = generator._generate_with_validation({}, get_style_by_key("formal"))
+
+        self.assertEqual(caption, "A complete caption.")
+        self.assertEqual(generator.retry_calls, 2)
+
+    def test_invalid_revision_requests_fresh_reaction_for_same_style(self):
+        validator = FakeValidator([
+            ValidationResult(2, 4, 4, "wrong tone"),
+            ValidationResult(4, 4, 4),
+        ])
+        generator = InvalidRevisionThenReplacementCaptionGenerator(
+            validator=validator,
+            revision_attempts=1,
+        )
+
+        caption = generator._generate_with_validation({}, get_style_by_key("sarcastic"))
+
+        self.assertEqual(caption, "A replacement caption in the requested style.")
+        self.assertEqual(generator.revision_calls, 1)
+        self.assertEqual(
+            validator.calls,
+            [
+                "A cat sits in the garden.",
+                "A replacement caption in the requested style.",
+            ],
+        )
+
+    def test_keeps_retrying_when_caption_retry_is_empty(self):
         generator = EmptyThenFallbackCaptionGenerator()
         canonical = {
             "subjects": [{"name": "cars"}],
@@ -148,7 +245,8 @@ class ValidationLoopTests(unittest.TestCase):
 
         caption = generator._generate_with_validation(canonical, get_style_by_key("formal"))
 
-        self.assertEqual(caption, "Cars move along the road in an autumn boulevard.")
+        self.assertEqual(caption, "A complete caption.")
+        self.assertEqual(generator.retry_calls, 3)
 
     def test_local_fallback_ignores_video_as_subject(self):
         generator = EmptyThenFallbackCaptionGenerator()
@@ -159,7 +257,7 @@ class ValidationLoopTests(unittest.TestCase):
             "environment": {"setting": "a city street"},
         }
 
-        caption = generator._generate_with_validation(
+        caption = generator._fallback_caption(
             canonical,
             get_style_by_key("humorous_non_tech"),
         )
@@ -178,7 +276,7 @@ class ValidationLoopTests(unittest.TestCase):
             "environment": {"setting": "an urban street"},
         }
 
-        caption = generator._generate_with_validation(
+        caption = generator._fallback_caption(
             canonical,
             get_style_by_key("humorous_non_tech"),
         )
@@ -214,6 +312,80 @@ class ValidationLoopTests(unittest.TestCase):
         self.assertEqual(non_tech.character_name, "Du Rong")
         self.assertIn("Curious about humans and their strange inventions", non_tech.traits)
         self.assertIn("Ah, technology. Tiny humans created magic and then made it wait in a queue.", non_tech.canned_responses)
+
+    def test_dragon_comments_on_validation_failure(self):
+        progress_messages = []
+        def progress_cb(msg, updates=None):
+            progress_messages.append(msg)
+
+        validator = FakeValidator([
+            ValidationResult(2, 4, 4, "wrong tone"),
+            ValidationResult(4, 4, 4),
+        ])
+        generator = CommentingFakeCaptionGenerator(
+            validator=validator,
+            comment_response="Oh, come on! That caption is not sarcastic enough.",
+        )
+
+        caption = generator._generate_with_validation(
+            {},
+            get_style_by_key("sarcastic"),
+            progress=progress_cb,
+        )
+
+        failed_msg_idx = -1
+        comment_msg_idx = -1
+        for idx, msg in enumerate(progress_messages):
+            if "Validation failed: wrong tone" in msg:
+                failed_msg_idx = idx
+            elif "Oh, come on! That caption is not sarcastic enough." in msg:
+                comment_msg_idx = idx
+
+        self.assertNotEqual(failed_msg_idx, -1)
+        self.assertNotEqual(comment_msg_idx, -1)
+        self.assertTrue(comment_msg_idx > failed_msg_idx)
+        comment_msg = progress_messages[comment_msg_idx]
+        self.assertTrue(comment_msg.startswith("["))
+        self.assertIn("]", comment_msg)
+
+    def test_dragon_comments_on_validation_failure_fallback(self):
+        progress_messages = []
+        def progress_cb(msg, updates=None):
+            progress_messages.append(msg)
+
+        validator = FakeValidator([
+            ValidationResult(2, 4, 4, "wrong tone"),
+            ValidationResult(4, 4, 4),
+        ])
+        generator = CommentingFakeCaptionGenerator(
+            validator=validator,
+            comment_response="",  # will trigger exception / fallback
+        )
+
+        caption = generator._generate_with_validation(
+            {},
+            get_style_by_key("sarcastic"),
+            progress=progress_cb,
+        )
+
+        failed_msg_idx = -1
+        comment_msg_idx = -1
+        for idx, msg in enumerate(progress_messages):
+            if "Validation failed: wrong tone" in msg:
+                failed_msg_idx = idx
+            elif failed_msg_idx != -1 and comment_msg_idx == -1:
+                # Find if any style's canned responses match the message content
+                for style in ALL_STYLES:
+                    name = style.character_name or style.name
+                    for canned in style.canned_responses:
+                        clean_canned = canned.strip().strip('"\'')
+                        if f"[{name}] {clean_canned}" == msg:
+                            comment_msg_idx = idx
+                            break
+
+        self.assertNotEqual(failed_msg_idx, -1)
+        self.assertNotEqual(comment_msg_idx, -1)
+        self.assertTrue(comment_msg_idx > failed_msg_idx)
 
 
 if __name__ == "__main__":

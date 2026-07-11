@@ -154,7 +154,12 @@ class TestDragonBoundary(unittest.TestCase):
         self.assertEqual(completions_mock.create.call_count, 1)
         call_kwargs = completions_mock.create.call_args[1]
         self.assertIn("review agent", call_kwargs["messages"][0]["content"])
-        self.assertIn("old-raw-text", call_kwargs["messages"][1]["content"])
+        msg_content = call_kwargs["messages"][1]["content"]
+        if isinstance(msg_content, list):
+            text_part = next(c["text"] for c in msg_content if c.get("type") == "text")
+            self.assertIn("old-raw-text", text_part)
+        else:
+            self.assertIn("old-raw-text", msg_content)
 
         # Check cache is updated to new reviewed format
         cached_data = self.cache.get_json(cache_key)

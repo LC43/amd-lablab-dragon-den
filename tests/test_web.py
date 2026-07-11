@@ -14,7 +14,7 @@ class NoopExecutor:
 def make_client(tmp_path: Path, executor=None) -> TestClient:
     params = web.WebParams(
         project_root=tmp_path,
-        web_dir=tmp_path / "web",
+        web_dir=tmp_path / "htdocs",
         assets_dir=tmp_path / "assets",
         job_dir=tmp_path / "web_jobs",
     )
@@ -49,16 +49,30 @@ def test_build_commentary_timeline_handles_missing_captions():
 
 def test_build_commentary_timeline_stays_inside_short_video_duration():
     captions = {
-        "formal": "One.",
-        "sarcastic": "Two.",
-        "humorous_tech": "Three.",
-        "humorous_non_tech": "Four.",
+        "formal": "One dragon watches traffic.",
+        "sarcastic": "Two cars discover asphalt.",
+        "humorous_tech": "Three packets cross the street.",
+        "humorous_non_tech": "Four trees witness the scene.",
     }
 
     timeline = web.build_commentary_timeline(captions, list(captions), 6)
 
     assert len(timeline) == 4
     assert all(0 <= line["start"] < line["end"] <= 6 for line in timeline)
+
+
+def test_build_commentary_timeline_filters_invalid_captions():
+    timeline = web.build_commentary_timeline(
+        {
+            "formal": "A valid caption enters the timeline.",
+            "humorous_tech": "-",
+            "sarcastic": "-.",
+        },
+        ["formal", "humorous_tech", "sarcastic"],
+        10,
+    )
+
+    assert [line["style"] for line in timeline] == ["formal"]
 
 
 def test_get_unknown_job_returns_404(tmp_path: Path):
@@ -81,6 +95,21 @@ def test_create_job_validates_unknown_style(tmp_path: Path):
     )
 
     assert response.status_code == 422
+
+
+def test_get_dragons_returns_profile_metadata(tmp_path: Path):
+    client = make_client(tmp_path)
+
+    response = client.get("/api/dragons")
+
+    assert response.status_code == 200
+    payload = response.json()
+    formal = next(item for item in payload if item["key"] == "formal")
+    assert formal["character_name"] == "Trí Long"
+    assert formal["name"] == "Formal"
+    assert formal["profile_image"] == "/assets/dragons/formal/profile/w3.png"
+    assert "Analysis initiated. I will now observe the available data." in formal["canned_responses"]
+    assert formal["animations"][0][0] == "/assets/dragons/formal/animations/animation1/w1.png"
 
 
 def test_create_job_persists_queued_job_without_running_worker(
@@ -125,7 +154,7 @@ def test_job_runner_records_steps(tmp_path: Path):
 
     params = web.WebParams(
         project_root=tmp_path,
-        web_dir=tmp_path / "web",
+        web_dir=tmp_path / "htdocs",
         assets_dir=tmp_path / "assets",
         job_dir=tmp_path / "web_jobs",
         config_factory=lambda: object(),
