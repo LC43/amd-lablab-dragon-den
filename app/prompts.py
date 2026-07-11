@@ -39,7 +39,8 @@ Rules:
 - Output ONLY the final caption text.
 - Do not output JSON, markdown, quotes, labels, or a prefix like "Caption:".
 - Do not mention the canonical JSON, instructions, rules, the user, or your task. Do NOT explicitly name yourself in the caption (e.g. do not say "I, Trí Long," or similar).
-- CRITICAL: Do NOT think out loud, write chain-of-thought, or write any introductory or conversational text. Start your response directly with the first word of the caption and output nothing else. Only output the caption text."""
+- CRITICAL: Do NOT think out loud, write chain-of-thought, or write any introductory or conversational text. Start your response directly with the first word of the caption and output nothing else. Only output the caption text.
+- Write one sentence only about the subject. Wrap the sentence in <<<< and >>>>."""
 
 
 STYLE_DEFINITIONS = {

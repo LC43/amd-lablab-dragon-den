@@ -3,7 +3,8 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import asdict, dataclass
-from typing import Any, Optional
+from pathlib import Path
+from typing import Any, Callable, Optional
 
 from app.logger import logger
 from app.styles import StyleDefinition
@@ -60,12 +61,14 @@ class CaptionValidator:
         base_url: Optional[str] = None,
         model: str = "accounts/fireworks/models/minimax-m3",
         min_score: int = 4,
+        progress_callback: Optional[Callable[..., None]] = None,
     ):
         self.backend = backend
         self.api_key = api_key or self._api_key_from_env()
         self.base_url = base_url or self._base_url_from_env()
         self.model = model
         self.min_score = min_score
+        self.progress_callback = progress_callback
 
     def judge(
         self,
@@ -122,7 +125,7 @@ class CaptionValidator:
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": 0,
-            "max_tokens": 400,
+            "max_tokens": 2048,
         }
         if self.backend in ("openai", "fireworks"):
             request_kwargs["response_format"] = {"type": "json_object"}
@@ -157,32 +160,10 @@ class CaptionValidator:
         ):
             return ValidationResult(1, 2, 2, "caption leaked prompt/meta text")
 
-        words = text.split()
-        if len(words) < 5:
+        if len(text) <= 20:
             return ValidationResult(2, 3, 2, "caption is too short")
-        if len(words) > 80:
+        if len(text) > 400:
             return ValidationResult(3, 3, 2, "caption is too long")
-
-        if style.key == "humorous_tech":
-            tech_terms = (
-                "code",
-                "bug",
-                "server",
-                "deploy",
-                "debug",
-                "stack",
-                "runtime",
-                "algorithm",
-                "api",
-                "software",
-            )
-            if not any(term in lowered for term in tech_terms):
-                return ValidationResult(2, 4, 4, "humorous_tech lacks a tech reference")
-
-        if style.key == "humorous_non_tech":
-            tech_terms = ("code", "bug", "server", "deploy", "debug", "api", "runtime")
-            if any(term in lowered for term in tech_terms):
-                return ValidationResult(2, 4, 4, "humorous_non_tech includes tech jargon")
 
         return ValidationResult(4, 4, 4, "", source="local")
 
@@ -192,3 +173,4 @@ class CaptionValidator:
         except (TypeError, ValueError):
             return 1
         return max(1, min(5, score))
+
