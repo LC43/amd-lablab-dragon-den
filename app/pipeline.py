@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import random
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -17,12 +19,19 @@ from app.logger import logger
 from app.merger import merge_observations
 from app.sampler import adaptive_sample
 from app.scenes import detect_scenes_histogram
+from app.styles import get_style_by_key
 from app.validator import CaptionValidator
 from app.vision import DragonAVision
 from app.whisper import AudioTranscriber
 
 
 class Pipeline:
+    @staticmethod
+    def frame_timestamp(frame_id: str, fps: float) -> float:
+        match = re.search(r"(\d+)$", frame_id)
+        frame_index = int(match.group(1)) if match else 0
+        return max(frame_index - 1, 0) / fps
+
     def __init__(
         self,
         config: Config,
@@ -37,6 +46,7 @@ class Pipeline:
             timeout=config.download_timeout,
             max_bytes=config.max_download_bytes,
             cancel_event=self.cancel_event,
+            allow_local_network=config.allow_local_network_videos,
         )
         self.extractor = Extractor(config.work_dir, cancel_event=self.cancel_event)
         self.vision = DragonAVision(
@@ -145,32 +155,71 @@ class Pipeline:
             frame_urls = [f"/work/frames/{Path(video_path).stem}/{f.name}" for f in sampled_frames]
             step(f"Selected {len(sampled_frames)} frame(s) for vision", updates={"frames": frame_urls})
 
-            frames_per_batch = self.config.vision_batch_size
-            frame_groups = [
-                sampled_frames[i:i + frames_per_batch]
-                for i in range(0, len(sampled_frames), frames_per_batch)
-            ]
-
             # Audio parsing is disabled for the competition path; run visual analysis only.
-            step(f"Running vision analysis in {len(frame_groups)} batch(es)")
+            step(f"Running one vision batch for {len(sampled_frames)} frame(s)")
             with ThreadPoolExecutor(max_workers=1) as pool:
-                vision_future = pool.submit(self.vision.analyze_frames_batch, frame_groups)
-                vision_results = vision_future.result()
+                vision_future = pool.submit(self.vision.analyze_frames_detailed, sampled_frames)
+                detailed = vision_future.result()
+                vision_results = [detailed["canonical"]]
+                frame_observations = detailed["frame_observations"]
 
             step(f"Vision returned {len(vision_results)} result(s)")
-            step("Merging visual and audio observations")
-            canonical = merge_observations(vision_results, transcript)
-            step("Visual and audio observations merged", updates={"canonical": canonical})
 
-            step("Generating styled captions")
-            captions = self.caption_gen.generate_all(canonical, requested_styles, progress=step)
-            step(f"Generated {len(captions)} caption(s)")
+            step("Merging visual observations")
+            canonical = merge_observations(vision_results, transcript)
+            step("Visual observations merged", updates={"canonical": canonical})
+
+            selected_styles = [style for style in (requested_styles or []) if style]
+            frame_reactions: list[dict[str, Any]] = []
+            if selected_styles and frame_observations:
+                def react(item: dict[str, Any]) -> dict[str, Any]:
+                    style = random.choice(selected_styles)
+                    frame_id = item["frame_id"]
+                    text = self.caption_gen.generate_frame_reaction(
+                        item["observation"], style, merged_context=canonical,
+                    )
+                    style_def = get_style_by_key(style)
+                    return {
+                        "type": "frame_reaction",
+                        "frame": item["frame"],
+                        "frame_id": frame_id,
+                        "time": self.frame_timestamp(frame_id, self.config.fps),
+                        "style": style,
+                        "dragon_name": (style_def.character_name or style_def.name) if style_def else style,
+                        "text": text,
+                    }
+
+                # Fork: generate frame reactions in parallel and stream results
+                with ThreadPoolExecutor(max_workers=len(frame_observations)) as reaction_pool:
+                    reaction_futures = [reaction_pool.submit(react, item) for item in frame_observations]
+                    for future in concurrent.futures.as_completed(reaction_futures):
+                        try:
+                            reaction = future.result()
+                            if reaction["text"]:
+                                frame_reactions.append(reaction)
+                                step("Frame reaction ready", updates={"frame_reactions": [reaction]})
+                        except Exception as exc:
+                            logger.warning("Frame reaction failed; continuing job: %s", exc)
+
+            phase_a_only = task.get("phase_a_only", False)
+            if phase_a_only:
+                step("Phase A only — skipping caption generation")
+                captions = {}
+            else:
+                step("Generating styled captions")
+                captions = self.caption_gen.generate_all(canonical, requested_styles, progress=step)
+                step(f"Generated {len(captions)} caption(s)")
 
             result = {
                 "task_id": task_id,
                 "captions": captions,
                 "canonical": canonical,
                 "frames": [f"/work/frames/{Path(video_path).stem}/{f.name}" for f in sampled_frames],
+                "frame_reactions": sorted(frame_reactions, key=lambda item: item["time"]),
+                "frame_observations": [
+                    {"frame_id": obs["frame_id"], "observation": obs["observation"]}
+                    for obs in frame_observations
+                ],
             }
 
             self.cache.set_json(cache_key, result)
@@ -204,6 +253,7 @@ class Pipeline:
             "llm_model": self.config.llm_model,
             "validation_model": self.config.validation_model if self.config.validation_enabled else "",
             "max_vision_frames": self.config.max_vision_frames,
+            "phase_a_only": task.get("phase_a_only", False),
         }
         import hashlib
 

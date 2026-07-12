@@ -33,13 +33,18 @@ def load_json(path: Path) -> dict[str, Any] | list | None:
     if not path.exists():
         return None
     with open(path) as f:
-        return json.load(f)
+        try:
+            return json.load(f)
+        except json.JSONDecodeError:
+            return None
 
 
 def save_json(path: Path, data: Any) -> None:
     ensure_dir(path.parent)
-    with open(path, "w") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False, default=str)
+    tmp.replace(path)
 
 
 def extract_json_object(text: str) -> dict[str, Any]:
@@ -138,6 +143,9 @@ _REASONING_STARTERS = (
     "the user is",
     "let me ",
     "i need to",
+    "we need to",
+    "we should",
+    "we can",
     "i don't need",
     "i should",
     "i'll ",
