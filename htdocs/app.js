@@ -24,9 +24,67 @@ let syncChatTimer = null;
 let reactionLoopTimer = null;
 let dragonProfiles = {};
 let waitingForJob = false;
+let approvedCaptionText = {};
+let clearedChatAfterApprovals = false;
+let lastQuickChatStyle = "";
+let consecutiveQuickChatCount = 0;
 const dragonIdleTimers = new Map();
 const dragonAnimationTimers = new Map();
+const dragonCooldowns = new Map();
+const QUICK_CHAT_INTRO_STAGGER_MS = 2800;
+const QUICK_CHAT_IDLE_START_DELAY_MS = 2200;
+const API_TIMEOUT_MS = 30000;
+const SUBMIT_RETRY_DELAYS_MS = [0, 1000, 2000];
+const POLL_INTERVAL_MS = 1800;
 submitButton.disabled = true;
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchWithTimeout(url, options = {}) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (error) {
+    if (error.name === "AbortError") {
+      throw new Error("The API did not respond within 30 seconds.");
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function createJobWithRetry(payload) {
+  let lastError;
+  for (let attempt = 0; attempt < SUBMIT_RETRY_DELAYS_MS.length; attempt += 1) {
+    if (SUBMIT_RETRY_DELAYS_MS[attempt]) {
+      await delay(SUBMIT_RETRY_DELAYS_MS[attempt]);
+    }
+    try {
+      const response = await fetchWithTimeout(BASE_URL + "/api/jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) {
+        const error = await response.json().catch(() => ({}));
+        const message = error.detail || "Could not create job.";
+        if (response.status < 500) throw Object.assign(new Error(message), { retryable: false });
+        throw Object.assign(new Error(message), { retryable: true });
+      }
+      return await response.json();
+    } catch (error) {
+      lastError = error;
+      if (error.retryable === false) {
+        throw error;
+      }
+    }
+  }
+  throw lastError || new Error("Could not create job.");
+}
 
 // Tab Switching Logic
 const tabButtons = document.querySelectorAll(".tab-button");
@@ -90,6 +148,8 @@ function renderDragonOptions(profiles) {
       image: profile.profile_image || "",
       color: profileColor(index),
       cannedResponses: profile.canned_responses || [],
+      introPool: [],
+      quickChatPool: splitQuickChatMessages(profile.canned_responses || []),
       animations: profile.animations || [],
     };
     dragonProfiles[dragon.key] = dragon;
@@ -121,6 +181,30 @@ function renderDragonOptions(profiles) {
   renderDragonStack();
 }
 
+function hydrateQuickChatPools(modalMessages = {}) {
+  Object.entries(dragonProfiles).forEach(([style, dragon]) => {
+    const styleMessages = modalMessages[style] || {};
+    dragon.quickChatPool = [
+      ...splitQuickChatMessages(dragon.cannedResponses || []),
+      ...splitQuickChatMessages(styleMessages.messages || []),
+    ];
+    dragon.introPool = splitQuickChatMessages(styleMessages.introductions || []);
+  });
+}
+
+async function loadDragonQuickChat() {
+  try {
+    const response = await fetch(BASE_URL + "/api/dragons/quick-chat?limit=200");
+    if (!response.ok) {
+      throw new Error("Could not load Modal quick-chat messages.");
+    }
+    hydrateQuickChatPools(await response.json());
+  } catch (error) {
+    console.warn(error);
+    hydrateQuickChatPools({});
+  }
+}
+
 async function loadDragonProfiles() {
   try {
     const response = await fetch(BASE_URL + "/api/dragons");
@@ -129,6 +213,7 @@ async function loadDragonProfiles() {
     }
     const profiles = await response.json();
     renderDragonOptions(profiles);
+    await loadDragonQuickChat();
     submitButton.disabled = false;
   } catch (error) {
     setStatus(error.message);
@@ -152,6 +237,94 @@ function randomItem(items) {
   return items[Math.floor(Math.random() * items.length)];
 }
 
+function splitQuickChatText(text) {
+  return (text || "")
+    .split(/(?<=[.!?])\s+/)
+    .map((sentence) => sentence.trim())
+    .filter(Boolean);
+}
+
+function splitQuickChatMessages(messages = []) {
+  return messages.flatMap(splitQuickChatText);
+}
+
+function takeQuickChatMessage(style) {
+  const dragon = dragonForStyle(style);
+  const pool = dragon.quickChatPool || [];
+  if (!pool.length) {
+    return "";
+  }
+  const index = Math.floor(Math.random() * pool.length);
+  const [message] = pool.splice(index, 1);
+  return message;
+}
+
+function takeIntroMessage(style) {
+  const dragon = dragonForStyle(style);
+  const pool = dragon.introPool || [];
+  if (!pool.length) {
+    return "";
+  }
+  const index = Math.floor(Math.random() * pool.length);
+  const [message] = pool.splice(index, 1);
+  return message;
+}
+
+function resetQuickChatScheduling() {
+  lastQuickChatStyle = "";
+  consecutiveQuickChatCount = 0;
+  dragonCooldowns.clear();
+}
+
+function markQuickChatSpeaker(style, styles) {
+  dragonCooldowns.forEach((waitingForStyles, cooledStyle) => {
+    if (cooledStyle === style) return;
+    waitingForStyles.delete(style);
+    if (!waitingForStyles.size) {
+      dragonCooldowns.delete(cooledStyle);
+    }
+  });
+
+  if (lastQuickChatStyle === style) {
+    consecutiveQuickChatCount += 1;
+  } else {
+    lastQuickChatStyle = style;
+    consecutiveQuickChatCount = 1;
+  }
+
+  if (consecutiveQuickChatCount >= 2) {
+    dragonCooldowns.set(style, new Set(styles.filter((candidate) => candidate !== style)));
+    consecutiveQuickChatCount = 0;
+    lastQuickChatStyle = "";
+  }
+}
+
+function scheduleTimer(key, callback, delayMs) {
+  const timer = setTimeout(() => {
+    dragonIdleTimers.delete(key);
+    callback();
+  }, delayMs);
+  dragonIdleTimers.set(key, timer);
+}
+
+function scheduleDragonIntroductions(styles) {
+  const intros = styles
+    .map((style) => ({ style, text: takeIntroMessage(style) }))
+    .filter((intro) => intro.text);
+
+  intros.forEach(({ style, text }, index) => {
+    scheduleTimer(`__intro_${index}__`, () => {
+      if (!waitingForJob) return;
+      if (!selectedStyles().includes(style)) return;
+      animateDragon(style);
+      appendIdleChatMessage(style, text);
+    }, index * QUICK_CHAT_INTRO_STAGGER_MS);
+  });
+
+  resetQuickChatScheduling();
+  return intros.length;
+}
+
 function clearDragonAnimation(style) {
   const timer = dragonAnimationTimers.get(style);
   if (timer) {
@@ -165,6 +338,7 @@ function clearWaitingDragons() {
   dragonIdleTimers.clear();
   dragonAnimationTimers.forEach((timer) => clearInterval(timer));
   dragonAnimationTimers.clear();
+  resetQuickChatScheduling();
   hideAllDragonBubbles();
 }
 
@@ -209,17 +383,18 @@ function idleLoopTick(styles) {
   // Bail if we're no longer waiting
   if (!waitingForJob) return;
 
-  // Pick eligible dragons (selected + has canned responses)
+  // Pick eligible dragons (selected + has remaining quick-chat responses)
   const eligible = styles.filter((s) => {
     const d = dragonForStyle(s);
-    return d.cannedResponses && d.cannedResponses.length;
+    return d.quickChatPool && d.quickChatPool.length;
   });
   if (!eligible.length) return;
 
-  const style = randomItem(eligible);
-  const dragon = dragonForStyle(style);
+  const activeEligible = eligible.filter((style) => !dragonCooldowns.has(style));
+  const style = randomItem(activeEligible.length ? activeEligible : eligible);
   animateDragon(style);
-  appendIdleChatMessage(style, randomItem(dragon.cannedResponses));
+  appendIdleChatMessage(style, takeQuickChatMessage(style));
+  markQuickChatSpeaker(style, styles);
 
   const timer = setTimeout(() => idleLoopTick(styles), randomDelay());
   // Store under a fixed key so clearWaitingDragons can still cancel it
@@ -230,11 +405,20 @@ function startWaitingDragons(styles = selectedStyles()) {
   clearWaitingDragons();
   hideAllDragonBubbles();
   livestreamChat.innerHTML = "";
+  livestreamChat.hidden = false;
   activeChatId = "";
+  resetQuickChatScheduling();
+  const introCount = scheduleDragonIntroductions(styles);
+  const introDelay = introCount > 0
+    ? (introCount - 1) * QUICK_CHAT_INTRO_STAGGER_MS
+    : 0;
 
   // Kick off after a short stagger so the page feels snappy first
-  const timer = setTimeout(() => idleLoopTick(styles), 800);
-  dragonIdleTimers.set("__loop__", timer);
+  scheduleTimer(
+    "__loop__",
+    () => idleLoopTick(styles),
+    introDelay + QUICK_CHAT_IDLE_START_DELAY_MS,
+  );
 }
 
 function renderCaptions(captions) {
@@ -323,6 +507,41 @@ function hideAllDragonBubbles() {
     }
     bubble.classList.remove("show");
   });
+}
+
+function showApprovedCaptions(captions) {
+  Object.entries(captions || {}).forEach(([style, text]) => {
+    const caption = (text || "").trim();
+    if (!caption) return;
+
+    const alreadyShown = approvedCaptionText[style] === caption;
+    approvedCaptionText[style] = caption;
+    showDragonBubble(style, caption, 0);
+    if (!alreadyShown) {
+      animateDragon(style);
+    }
+  });
+}
+
+function allApprovedCaptionsVisible(styles, captions) {
+  return styles.length > 0 && styles.every((style) => {
+    const caption = (captions[style] || "").trim();
+    if (!caption) return false;
+
+    const wrapper = [...dragonStack.querySelectorAll(".dragon-wrapper")]
+      .find((el) => el.dataset.style === style);
+    const bubble = wrapper ? wrapper.querySelector(".dragon-bubble") : null;
+    return bubble && bubble.classList.contains("show") && bubble.textContent === caption;
+  });
+}
+
+function clearRightChatAfterAllApprovals(styles, captions) {
+  if (clearedChatAfterApprovals) return;
+  if (!allApprovedCaptionsVisible(styles, captions)) return;
+
+  livestreamChat.innerHTML = "";
+  livestreamChat.hidden = true;
+  clearedChatAfterApprovals = true;
 }
 
 function renderSteps(steps) {
@@ -480,9 +699,10 @@ function syncChat() {
 }
 
 async function pollJob(jobId) {
-  const response = await fetch(`${BASE_URL}/api/jobs/${jobId}`);
+  const response = await fetchWithTimeout(`${BASE_URL}/api/jobs/${jobId}`);
   if (!response.ok) {
-    throw new Error("Could not fetch job status.");
+    const error = await response.json().catch(() => ({}));
+    throw new Error(error.detail || "Could not fetch job status.");
   }
 
   const job = await response.json();
@@ -497,6 +717,15 @@ async function pollJob(jobId) {
   if (job.canonical && Object.keys(job.canonical).length && tabAnalysis.disabled) {
     tabAnalysis.disabled = false;
     renderAnalysis(job.canonical);
+  }
+
+  const partialCaptions = job.captions || {};
+  if (Object.keys(partialCaptions).length) {
+    renderCaptions(partialCaptions);
+    if (job.status !== "completed") {
+      showApprovedCaptions(partialCaptions);
+      clearRightChatAfterAllApprovals(job.styles || selectedStyles(), partialCaptions);
+    }
   }
 
   if (job.status === "completed") {
@@ -525,8 +754,11 @@ async function pollJob(jobId) {
     const captions = job.captions || {};
     if (Object.keys(captions).length) {
       startReactionLoop(captions);
+      livestreamChat.innerHTML = "";
+      livestreamChat.hidden = true;
+      clearedChatAfterApprovals = true;
     }
-    return;
+    return true;
   }
 
   if (job.status === "failed") {
@@ -536,7 +768,22 @@ async function pollJob(jobId) {
     clearWaitingDragons();
     setLoading(false);
     setStatus(`Failed: ${job.error || "Unknown error"}`);
+    return true;
   }
+  return false;
+}
+
+function scheduleJobPoll(jobId) {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(async () => {
+    try {
+      const terminal = await pollJob(jobId);
+      if (!terminal) scheduleJobPoll(jobId);
+    } catch (error) {
+      setStatus(`Waiting for API: ${error.message}`);
+      scheduleJobPoll(jobId);
+    }
+  }, POLL_INTERVAL_MS);
 }
 
 form.addEventListener("submit", async (event) => {
@@ -551,6 +798,8 @@ form.addEventListener("submit", async (event) => {
   clearWaitingDragons();
   stopReactionLoop();
   commentary = [];
+  approvedCaptionText = {};
+  clearedChatAfterApprovals = false;
   setPreviewVideo(form.video_url.value);
   renderDragonStack(styles);
   renderCaptions({});
@@ -571,31 +820,19 @@ form.addEventListener("submit", async (event) => {
   analysisJson.textContent = "";
 
   try {
-    const response = await fetch(BASE_URL + "/api/jobs", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        video_url: form.video_url.value,
-        styles,
-      }),
+    const requestId = crypto.randomUUID
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const created = await createJobWithRetry({
+      request_id: requestId,
+      video_url: form.video_url.value,
+      styles,
+      use_lora: Boolean(form.use_lora && !form.use_lora.disabled && form.use_lora.checked),
+      unrepeated_topic: form.unrepeated_topic && form.unrepeated_topic.checked,
     });
-
-    if (!response.ok) {
-      const error = await response.json().catch(() => ({}));
-      throw new Error(error.detail || "Could not create job.");
-    }
-
-    const created = await response.json();
     setStatus(`queued: ${created.job_id}`);
-    pollTimer = setInterval(() => {
-      pollJob(created.job_id).catch((error) => {
-        clearInterval(pollTimer);
-        pollTimer = null;
-        setLoading(false);
-        setStatus(error.message);
-      });
-    }, 1800);
-    await pollJob(created.job_id);
+    const terminal = await pollJob(created.job_id);
+    if (!terminal) scheduleJobPoll(created.job_id);
   } catch (error) {
     waitingForJob = false;
     clearWaitingDragons();

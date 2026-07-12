@@ -7,6 +7,12 @@
     <script>const BASE_URL = '';</script>
     <base href="/">
     <link rel="stylesheet" href="styles.css">
+    <link rel="icon" type="image/png" href="/assets/favicon-96x96.png" sizes="96x96" />
+    <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
+    <link rel="shortcut icon" href="/assets/favicon.ico" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png" />
+    <meta name="apple-mobile-web-app-title" content="Dragon Den" />
+    <link rel="manifest" href="/assets/site.webmanifest" />
   </head>
   <body>
     <main class="shell">
@@ -31,6 +37,18 @@
           <fieldset class="dragon-selector">
             <legend>Dragons</legend>
             <div id="dragon-options" class="dragon-options"></div>
+          </fieldset>
+
+          <fieldset class="options-group">
+            <legend>Options</legend>
+            <label class="option-checkbox">
+              <input type="checkbox" name="use_lora" value="1" disabled>
+              <span>Use LoRA models (temporarily unavailable)</span>
+            </label>
+            <label class="option-checkbox">
+              <input type="checkbox" name="unrepeated_topic" value="1">
+              <span>Avoid repeated topics</span>
+            </label>
           </fieldset>
 
           <button id="submit-button" type="submit">Run commentary</button>
