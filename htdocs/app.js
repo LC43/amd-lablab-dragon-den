@@ -28,6 +28,7 @@ let approvedCaptionText = {};
 let clearedChatAfterApprovals = false;
 let lastQuickChatStyle = "";
 let consecutiveQuickChatCount = 0;
+let shownValidationEventCount = 0;
 const dragonIdleTimers = new Map();
 const dragonAnimationTimers = new Map();
 const dragonCooldowns = new Map();
@@ -538,6 +539,7 @@ function allApprovedCaptionsVisible(styles, captions) {
 function clearRightChatAfterAllApprovals(styles, captions) {
   if (clearedChatAfterApprovals) return;
   if (!allApprovedCaptionsVisible(styles, captions)) return;
+  if (shownValidationEventCount > 0) return;
 
   livestreamChat.innerHTML = "";
   livestreamChat.hidden = true;
@@ -601,6 +603,9 @@ function buildChatMessage(line) {
   const dragon = dragonForStyle(line.style);
   const message = document.createElement("article");
   message.className = "chat-message";
+  if (line.variant) {
+    message.classList.add(line.variant);
+  }
   message.style.setProperty("--dragon-color", dragon.color);
 
   const avatar = document.createElement("img");
@@ -611,13 +616,73 @@ function buildChatMessage(line) {
   const meta = document.createElement("div");
   meta.className = "chat-meta";
   meta.textContent = `${dragon.name} · ${dragon.style}`;
+  body.append(meta);
+
+  if (line.replyTo) {
+    const reply = document.createElement("div");
+    reply.className = "chat-reply-context";
+    reply.textContent = line.replyTo;
+    body.append(reply);
+  }
 
   const text = document.createElement("p");
   text.textContent = line.text;
 
-  body.append(meta, text);
+  body.append(text);
   message.append(avatar, body);
   return message;
+}
+
+function appendSystemChatLine(text) {
+  const line = document.createElement("div");
+  line.className = "chat-system-line";
+  line.textContent = text;
+  livestreamChat.append(line);
+  livestreamChat.scrollTop = livestreamChat.scrollHeight;
+}
+
+function validationScoreText(event) {
+  const score = Number(event.weighted_score || 0);
+  if (score > 0) {
+    return `score ${score.toFixed(score % 1 === 0 ? 0 : 1)}`;
+  }
+  return `style ${event.style_fit}, accuracy ${event.accuracy}, specificity ${event.specificity}`;
+}
+
+function validationStatusText(event) {
+  const status = event.status === "passed" ? "passed" : "failed";
+  const issue = event.issue ? ` · ${event.issue}` : "";
+  return `Validation ${status} · ${validationScoreText(event)}${issue}`;
+}
+
+function appendValidationEvent(event) {
+  livestreamChat.hidden = false;
+  if (event.type === "validation_result") {
+    animateDragon(event.style);
+    livestreamChat.append(buildChatMessage({
+      style: event.style,
+      text: event.caption || "",
+      variant: "validation-attempt",
+    }));
+    appendSystemChatLine(validationStatusText(event));
+    return;
+  }
+  if (event.type === "validation_reply") {
+    animateDragon(event.style);
+    livestreamChat.append(buildChatMessage({
+      style: event.style,
+      text: event.text || "",
+      replyTo: event.reply_to_caption || "",
+      variant: "validation-reply",
+    }));
+    livestreamChat.scrollTop = livestreamChat.scrollHeight;
+  }
+}
+
+function renderValidationEvents(events = []) {
+  const nextEvents = events.slice(shownValidationEventCount);
+  nextEvents.forEach(appendValidationEvent);
+  shownValidationEventCount = events.length;
 }
 
 function stopReactionLoop() {
@@ -708,6 +773,7 @@ async function pollJob(jobId) {
   const job = await response.json();
   setStatus(`${job.status}: ${job.progress || ""}`.trim());
   renderSteps(job.steps || []);
+  renderValidationEvents(job.validation_events || []);
 
   // Enable and render tabs as soon as their data is available
   if (job.frames && job.frames.length && tabFrames.disabled) {
@@ -800,6 +866,7 @@ form.addEventListener("submit", async (event) => {
   commentary = [];
   approvedCaptionText = {};
   clearedChatAfterApprovals = false;
+  shownValidationEventCount = 0;
   setPreviewVideo(form.video_url.value);
   renderDragonStack(styles);
   renderCaptions({});
