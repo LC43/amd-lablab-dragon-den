@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from fastapi.testclient import TestClient
 
@@ -83,6 +84,14 @@ def test_get_unknown_job_returns_404(tmp_path: Path):
     assert response.status_code == 404
 
 
+def test_project_file_route_is_not_exposed(tmp_path: Path):
+    client = make_client(tmp_path)
+
+    response = client.get("/@fs/app/config.py")
+
+    assert response.status_code == 404
+
+
 def test_create_job_validates_unknown_style(tmp_path: Path):
     client = make_client(tmp_path)
 
@@ -112,6 +121,54 @@ def test_get_dragons_returns_profile_metadata(tmp_path: Path):
     assert formal["animations"][0][0] == "/assets/dragons/formal/animations/animation1/w1.png"
 
 
+def test_get_quick_chat_returns_empty_lists_without_asset(tmp_path: Path):
+    client = make_client(tmp_path)
+
+    response = client.get("/api/dragons/quick-chat")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert set(payload) == {"formal", "sarcastic", "humorous_tech", "humorous_non_tech"}
+    assert all(
+        messages == {"introductions": [], "messages": []}
+        for messages in payload.values()
+    )
+
+
+def test_get_quick_chat_samples_from_asset_with_limit(tmp_path: Path):
+    asset_path = tmp_path / "assets" / "dragons" / "quick_chat" / "modal_quick_chat.json"
+    asset_path.parent.mkdir(parents=True)
+    asset_path.write_text(
+        json.dumps(
+            {
+                "formal": {
+                    "introduction": ["formal intro 1", "formal intro 2", "formal intro 3"],
+                    "waiting": ["formal wait 1", "formal wait 2", "formal wait 3"],
+                },
+                "sarcastic": {"introduction": ["sarcastic intro 1"], "waiting": ["sarcastic wait 1"]},
+                "humorous_tech": {"introduction": [""], "waiting": ["tech wait 1", ""]},
+                "humorous_non_tech": ["legacy general 1", "legacy general 2"],
+            }
+        )
+    )
+    client = make_client(tmp_path)
+
+    response = client.get("/api/dragons/quick-chat?limit=2")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert len(payload["formal"]["introductions"]) == 2
+    assert len(payload["formal"]["messages"]) == 2
+    assert set(payload["formal"]["introductions"]).issubset({"formal intro 1", "formal intro 2", "formal intro 3"})
+    assert set(payload["formal"]["messages"]).issubset({"formal wait 1", "formal wait 2", "formal wait 3"})
+    assert payload["sarcastic"]["introductions"] == ["sarcastic intro 1"]
+    assert payload["sarcastic"]["messages"] == ["sarcastic wait 1"]
+    assert payload["humorous_tech"]["introductions"] == []
+    assert payload["humorous_tech"]["messages"] == ["tech wait 1"]
+    assert payload["humorous_non_tech"]["introductions"] == []
+    assert len(payload["humorous_non_tech"]["messages"]) == 2
+
+
 def test_create_job_persists_queued_job_without_running_worker(
     tmp_path: Path,
 ):
@@ -132,6 +189,149 @@ def test_create_job_persists_queued_job_without_running_worker(
     assert job["status"] == "queued"
     assert job["styles"] == ["formal"]
     assert job["steps"][0]["message"] == "Queued"
+
+
+def test_create_job_rejects_unsafe_video_url(tmp_path: Path, monkeypatch):
+    client = make_client(tmp_path)
+    monkeypatch.setattr(web.Downloader, "validate_url", lambda url: (_ for _ in ()).throw(ValueError("disallowed address")))
+
+    response = client.post(
+        "/api/jobs",
+        json={"video_url": "http://127.0.0.1/video.mp4", "styles": ["formal"]},
+    )
+
+    assert response.status_code == 422
+
+
+def test_create_job_enforces_per_ip_active_limit(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(web, "IP_ACTIVE_JOB_LIMIT", 1)
+    monkeypatch.setattr(web.Downloader, "validate_url", lambda url: None)
+    client = make_client(tmp_path)
+
+    first = client.post("/api/jobs", json={"video_url": "https://example.com/one.mp4", "styles": ["formal"]})
+    second = client.post("/api/jobs", json={"video_url": "https://example.com/two.mp4", "styles": ["formal"]})
+
+    assert first.status_code == 200
+    assert second.status_code == 429
+
+
+def test_create_job_enforces_global_active_limit(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(web, "GLOBAL_ACTIVE_JOB_LIMIT", 1)
+    monkeypatch.setattr(web, "IP_ACTIVE_JOB_LIMIT", 5)
+    monkeypatch.setattr(web.Downloader, "validate_url", lambda url: None)
+    client = make_client(tmp_path)
+
+    first = client.post("/api/jobs", headers={"X-Forwarded-For": "198.51.100.1"}, json={"video_url": "https://example.com/one.mp4", "styles": ["formal"]})
+    second = client.post("/api/jobs", headers={"X-Forwarded-For": "198.51.100.2"}, json={"video_url": "https://example.com/two.mp4", "styles": ["formal"]})
+
+    assert first.status_code == 200
+    assert second.status_code == 503
+
+
+def test_create_job_is_idempotent_for_request_id(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(web, "IP_ACTIVE_JOB_LIMIT", 1)
+    monkeypatch.setattr(web.Downloader, "validate_url", lambda url: None)
+    client = make_client(tmp_path)
+    payload = {
+        "request_id": "request-idempotency-1234",
+        "video_url": "https://example.com/video.mp4",
+        "styles": ["formal"],
+    }
+
+    first = client.post("/api/jobs", json=payload)
+    second = client.post("/api/jobs", json=payload)
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert second.json()["job_id"] == first.json()["job_id"]
+    assert len(list((tmp_path / "web_jobs").glob("*.json"))) == 1
+
+
+def test_job_retries_then_completes(tmp_path: Path, monkeypatch):
+    class SyncExecutor:
+        def submit(self, fn, *args, **kwargs):
+            fn(*args, **kwargs)
+
+    attempts = []
+
+    class FakeDownloader:
+        def cached_path(self, url):
+            return tmp_path / "missing.mp4"
+
+    class FakePipeline:
+        def __init__(self, config):
+            self.downloader = FakeDownloader()
+
+        def process_task(self, task, progress=None):
+            attempts.append(task["task_id"])
+            if len(attempts) < 3:
+                raise RuntimeError("temporary API failure")
+            return {"captions": {"formal": "Recovered commentary."}}
+
+    monkeypatch.setattr(web, "Pipeline", FakePipeline)
+    monkeypatch.setattr(web.Downloader, "validate_url", lambda url: None)
+    params = web.WebParams(
+        project_root=tmp_path,
+        web_dir=tmp_path / "htdocs",
+        assets_dir=tmp_path / "assets",
+        job_dir=tmp_path / "web_jobs",
+        config_factory=lambda: object(),
+    )
+    client = TestClient(web.create_app(params=params, executor=SyncExecutor()))
+
+    response = client.post(
+        "/api/jobs",
+        json={"video_url": "https://example.com/video.mp4", "styles": ["formal"]},
+    )
+    job = web.read_job(tmp_path / "web_jobs", response.json()["job_id"])
+
+    assert len(attempts) == 3
+    assert job["status"] == "completed"
+    assert job["attempt"] == 3
+    assert job["fallback_used"] is False
+    assert job["captions"] == {"formal": "Recovered commentary."}
+
+
+def test_job_uses_local_fallback_after_three_failures(tmp_path: Path, monkeypatch):
+    class SyncExecutor:
+        def submit(self, fn, *args, **kwargs):
+            fn(*args, **kwargs)
+
+    attempts = []
+
+    class FakePipeline:
+        def __init__(self, config):
+            attempts.append(config)
+
+        def process_task(self, task, progress=None):
+            raise RuntimeError("external API unavailable")
+
+    monkeypatch.setattr(web, "Pipeline", FakePipeline)
+    monkeypatch.setattr(web.Downloader, "validate_url", lambda url: None)
+    params = web.WebParams(
+        project_root=tmp_path,
+        web_dir=tmp_path / "htdocs",
+        assets_dir=tmp_path / "assets",
+        job_dir=tmp_path / "web_jobs",
+        config_factory=lambda: object(),
+    )
+    client = TestClient(web.create_app(params=params, executor=SyncExecutor()))
+
+    response = client.post(
+        "/api/jobs",
+        json={
+            "video_url": "https://example.com/video.mp4",
+            "styles": ["formal", "sarcastic"],
+        },
+    )
+    job = web.read_job(tmp_path / "web_jobs", response.json()["job_id"])
+
+    assert len(attempts) == 3
+    assert job["status"] == "completed"
+    assert job["fallback_used"] is True
+    assert set(job["captions"]) == {"formal", "sarcastic"}
+    assert len(job["commentary"]) == 2
+    assert job["error"] == "external API unavailable"
 
 
 def test_job_runner_records_steps(tmp_path: Path):
@@ -180,3 +380,51 @@ def test_job_runner_records_steps(tmp_path: Path):
     assert "Loading configuration" in messages
     assert "Fake download" in messages
     assert "Fake caption generation" in messages
+
+
+def test_job_runner_merges_partial_caption_updates(tmp_path: Path):
+    class SyncExecutor:
+        def submit(self, fn, *args, **kwargs):
+            fn(*args, **kwargs)
+
+    class FakeDownloader:
+        def cached_path(self, url):
+            return tmp_path / "missing.mp4"
+
+    class FakePipeline:
+        def __init__(self, config):
+            self.downloader = FakeDownloader()
+
+        def process_task(self, task, progress=None):
+            progress("Formal approved", {"captions": {"formal": "A formal caption."}})
+            progress("Sarcastic approved", {"captions": {"sarcastic": "A sarcastic caption."}})
+            return {"task_id": task["task_id"], "captions": {"formal": "A formal caption."}}
+
+    params = web.WebParams(
+        project_root=tmp_path,
+        web_dir=tmp_path / "htdocs",
+        assets_dir=tmp_path / "assets",
+        job_dir=tmp_path / "web_jobs",
+        config_factory=lambda: object(),
+    )
+    original_pipeline = web.Pipeline
+    web.Pipeline = FakePipeline
+    try:
+        client = TestClient(web.create_app(params=params, executor=SyncExecutor()))
+        response = client.post(
+            "/api/jobs",
+            json={
+                "video_url": "https://example.com/video.mp4",
+                "styles": ["formal", "sarcastic"],
+            },
+        )
+    finally:
+        web.Pipeline = original_pipeline
+
+    assert response.status_code == 200
+    payload = response.json()
+    job = web.read_job(tmp_path / "web_jobs", payload["job_id"])
+    assert job["captions"] == {
+        "formal": "A formal caption.",
+        "sarcastic": "A sarcastic caption.",
+    }

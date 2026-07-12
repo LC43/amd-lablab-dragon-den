@@ -1,21 +1,25 @@
 from __future__ import annotations
 
 import os
+import random
+import time
 import uuid
+from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
 from typing import Any, Protocol
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, HttpUrl
 
 from app.caption import caption_looks_incomplete
 from app.config import Config
+from app.downloader import Downloader
 from app.extractor import Extractor
 from app.logger import logger, setup_logger
 from app.pipeline import Pipeline
@@ -24,6 +28,11 @@ from app.utils import ensure_dir, load_json, save_json
 
 
 BASE_URL = os.environ.get("BASE_URL", "").rstrip("/")
+IP_SUBMISSIONS_PER_HOUR = int(os.environ.get("IP_SUBMISSIONS_PER_HOUR", "10"))
+IP_ACTIVE_JOB_LIMIT = int(os.environ.get("IP_ACTIVE_JOB_LIMIT", "2"))
+GLOBAL_ACTIVE_JOB_LIMIT = int(os.environ.get("GLOBAL_ACTIVE_JOB_LIMIT", "8"))
+RATE_LIMIT_WINDOW_SEC = 3600
+MAX_JOB_ATTEMPTS = 3
 
 
 class JobExecutor(Protocol):
@@ -50,8 +59,11 @@ class WebParams:
 
 
 class JobRequest(BaseModel):
+    request_id: str = Field(default_factory=lambda: uuid.uuid4().hex, min_length=16, max_length=64)
     video_url: HttpUrl
     styles: list[str] = Field(default_factory=lambda: ["formal"])
+    use_lora: bool = False
+    unrepeated_topic: bool = False
 
 
 class JobCreated(BaseModel):
@@ -77,6 +89,26 @@ def write_job(job_dir: Path, job: dict[str, Any]) -> None:
     save_json(job_path(job_dir, job["job_id"]), job)
 
 
+def find_job_by_request_id(job_dir: Path, request_id: str) -> dict[str, Any] | None:
+    if not job_dir.exists():
+        return None
+    for path in job_dir.glob("*.json"):
+        job = load_json(path)
+        if isinstance(job, dict) and job.get("request_id") == request_id:
+            return job
+    return None
+
+
+def fallback_captions(styles: list[str]) -> dict[str, str]:
+    messages = {
+        "formal": "This video clip could not be processed into a reliable caption.",
+        "sarcastic": "The video apparently chose mystery over cooperation.",
+        "humorous_tech": "The caption pipeline hit an exception before shipping a usable build.",
+        "humorous_non_tech": "This clip refused to play along, so the caption took a rain check.",
+    }
+    return {style: messages.get(style, messages["formal"]) for style in styles}
+
+
 def normalize_styles(styles: list[str]) -> list[str]:
     allowed = set(get_style_names())
     normalized = []
@@ -86,6 +118,60 @@ def normalize_styles(styles: list[str]) -> list[str]:
         if style not in normalized:
             normalized.append(style)
     return normalized
+
+
+def _clean_message_list(messages: Any) -> list[str]:
+    if not isinstance(messages, list):
+        return []
+    return [
+        message.strip()
+        for message in messages
+        if isinstance(message, str) and message.strip()
+    ]
+
+
+def load_quick_chat_messages(assets_dir: Path) -> dict[str, dict[str, list[str]]]:
+    quick_chat_path = assets_dir / "dragons" / "quick_chat" / "modal_quick_chat.json"
+    data = load_json(quick_chat_path)
+    styles = get_style_names()
+    if not isinstance(data, dict):
+        return {
+            style: {"introductions": [], "messages": []}
+            for style in styles
+        }
+
+    messages_by_style: dict[str, dict[str, list[str]]] = {}
+    for style in styles:
+        style_data = data.get(style, {})
+        if isinstance(style_data, dict):
+            introductions = _clean_message_list(style_data.get("introduction"))
+            messages = _clean_message_list(style_data.get("waiting"))
+        else:
+            introductions = []
+            messages = _clean_message_list(style_data)
+        messages_by_style[style] = {
+            "introductions": introductions,
+            "messages": messages,
+        }
+    return messages_by_style
+
+
+def sample_quick_chat_messages(
+    messages_by_style: dict[str, dict[str, list[str]]],
+    limit: int,
+) -> dict[str, dict[str, list[str]]]:
+    sampled = {}
+    for style in get_style_names():
+        style_messages = messages_by_style.get(style, {})
+        introductions = style_messages.get("introductions", [])
+        messages = style_messages.get("messages", [])
+        introduction_count = min(limit, len(introductions))
+        message_count = min(limit, len(messages))
+        sampled[style] = {
+            "introductions": random.sample(introductions, introduction_count) if introduction_count else [],
+            "messages": random.sample(messages, message_count) if message_count else [],
+        }
+    return sampled
 
 
 def build_commentary_timeline(
@@ -131,13 +217,50 @@ def create_app(
     params = params or WebParams.defaults()
     executor = executor or ThreadPoolExecutor(max_workers=1)
     jobs_lock = Lock()
+    quota_lock = Lock()
+    submission_times: dict[str, deque[float]] = defaultdict(deque)
+    active_by_ip: dict[str, int] = defaultdict(int)
+    job_clients: dict[str, str] = {}
+    active_total = 0
     web_app = FastAPI(title="Dragon Commentary Studio")
+
+    def reserve_job(client_ip: str) -> None:
+        nonlocal active_total
+        now = time.monotonic()
+        cutoff = now - RATE_LIMIT_WINDOW_SEC
+        with quota_lock:
+            history = submission_times[client_ip]
+            while history and history[0] < cutoff:
+                history.popleft()
+            if len(history) >= IP_SUBMISSIONS_PER_HOUR:
+                raise HTTPException(status_code=429, detail="Submission quota exceeded")
+            if active_by_ip[client_ip] >= IP_ACTIVE_JOB_LIMIT:
+                raise HTTPException(status_code=429, detail="Too many active jobs for this IP")
+            if active_total >= GLOBAL_ACTIVE_JOB_LIMIT:
+                raise HTTPException(status_code=503, detail="Job queue is full")
+            history.append(now)
+            active_by_ip[client_ip] += 1
+            active_total += 1
+
+    def release_job(client_ip: str) -> None:
+        nonlocal active_total
+        with quota_lock:
+            active_by_ip[client_ip] = max(0, active_by_ip[client_ip] - 1)
+            active_total = max(0, active_total - 1)
 
     def update_job(job_id: str, **updates: Any) -> dict[str, Any]:
         with jobs_lock:
             job = read_job(params.job_dir, job_id)
             if job is None:
                 raise KeyError(job_id)
+            if "captions" in updates:
+                updates = {
+                    **updates,
+                    "captions": {
+                        **job.get("captions", {}),
+                        **updates.get("captions", {}),
+                    },
+                }
             job.update(updates)
             job["updated_at"] = utc_now()
             write_job(params.job_dir, job)
@@ -158,97 +281,176 @@ def create_app(
         job = read_job(params.job_dir, job_id)
         if job is None:
             return
+        with quota_lock:
+            client_ip = job_clients.get(job_id, "unknown")
+
+        started = time.monotonic()
+        total_timeout = 600
+        last_error = ""
+        pipeline = None
 
         try:
+            base_config = params.config_factory()
+            total_timeout = int(getattr(base_config, "max_total_duration_sec", total_timeout))
             update_job(job_id, status="running", progress="Starting")
-            add_job_step(job_id, "Loading configuration")
-            config = params.config_factory()
-            def progress_callback(message: str, updates: dict[str, Any] | None = None) -> None:
-                add_job_step(job_id, message)
-                if updates:
-                    update_job(job_id, **updates)
+            for attempt in range(1, MAX_JOB_ATTEMPTS + 1):
+                remaining = total_timeout - (time.monotonic() - started)
+                if remaining <= 0:
+                    last_error = f"Job exceeded maximum runtime of {total_timeout}s"
+                    break
 
-            add_job_step(
-                job_id,
-                "Creating pipeline: "
-                f"vision={getattr(config, 'vision_model', 'unknown')}, "
-                f"captions={getattr(config, 'llm_model', 'unknown')}",
-            )
-            import inspect
-            try:
-                sig = inspect.signature(Pipeline.__init__)
-                has_progress = "progress_callback" in sig.parameters
-            except Exception:
-                has_progress = False
+                update_job(job_id, attempt=attempt, progress=f"Attempt {attempt} of {MAX_JOB_ATTEMPTS}")
+                add_job_step(job_id, f"Starting attempt {attempt} of {MAX_JOB_ATTEMPTS}")
+                config = replace(base_config, max_total_duration_sec=max(1, int(remaining))) if isinstance(base_config, Config) else base_config
+                try:
+                    config.use_lora = job.get("use_lora", False)
+                    config.unrepeated_topic = job.get("unrepeated_topic", False)
+                    config.max_total_duration_sec = max(1, int(remaining))
+                except AttributeError:
+                    pass
 
-            if has_progress:
-                pipeline = Pipeline(config, progress_callback=progress_callback)
-            else:
-                pipeline = Pipeline(config)
-            task = {
-                "task_id": job_id,
-                "video_url": job["video_url"],
-                "styles": job["styles"],
-            }
+                def progress_callback(message: str, updates: dict[str, Any] | None = None) -> None:
+                    add_job_step(job_id, message)
+                    if updates:
+                        update_job(job_id, **updates)
 
-            result = pipeline.process_task(
-                task,
-                progress=progress_callback,
-            )
-            add_job_step(job_id, "Resolving cached video path")
-            video_path = pipeline.downloader.cached_path(job["video_url"])
-            duration = 0.0
-            if video_path.exists():
-                add_job_step(job_id, "Reading video duration")
-                duration = Extractor(config.work_dir).get_duration(video_path)
+                try:
+                    add_job_step(job_id, "Loading configuration")
+                    import inspect
+                    try:
+                        has_progress = "progress_callback" in inspect.signature(Pipeline.__init__).parameters
+                    except Exception:
+                        has_progress = False
+                    pipeline = Pipeline(config, progress_callback=progress_callback) if has_progress else Pipeline(config)
+                    result = pipeline.process_task(
+                        {"task_id": job_id, "video_url": job["video_url"], "styles": job["styles"]},
+                        progress=progress_callback,
+                    )
+                    video_path = pipeline.downloader.cached_path(job["video_url"])
+                    duration = 0.0
+                    if video_path.exists():
+                        add_job_step(job_id, "Reading video duration")
+                        duration = Extractor(config.work_dir).get_duration(video_path)
+                    captions = result.get("captions", {})
+                    commentary = build_commentary_timeline(captions, job["styles"], duration)
+                    update_job(
+                        job_id,
+                        status="completed",
+                        progress="Complete",
+                        captions=captions,
+                        commentary=commentary,
+                        duration=duration,
+                        video_ready=video_path.exists(),
+                        canonical=result.get("canonical", {}),
+                        frames=result.get("frames", []),
+                        fallback_used=False,
+                        error=None,
+                    )
+                    return
+                except Exception as exc:
+                    last_error = str(exc)
+                    logger.exception("Web job %s attempt %d failed", job_id, attempt)
+                    add_job_step(job_id, f"Attempt {attempt} failed: {exc}")
+                    if attempt < MAX_JOB_ATTEMPTS and time.monotonic() - started < total_timeout:
+                        add_job_step(job_id, "Retrying shortly")
 
-            captions = result.get("captions", {})
-            add_job_step(job_id, "Building timed dragon commentary")
-            commentary = build_commentary_timeline(captions, job["styles"], duration)
+            captions = fallback_captions(job["styles"])
+            add_job_step(job_id, "Using local fallback commentary")
             update_job(
                 job_id,
                 status="completed",
-                progress="Complete",
+                progress="Complete with fallback",
                 captions=captions,
-                commentary=commentary,
-                duration=duration,
-                video_ready=video_path.exists(),
-                canonical=result.get("canonical", {}),
-                frames=result.get("frames", []),
+                commentary=build_commentary_timeline(captions, job["styles"], 8.0),
+                duration=0.0,
+                video_ready=False,
+                canonical={},
+                frames=[],
+                fallback_used=True,
+                error=last_error or "Processing attempts exhausted",
             )
-        except TimeoutError as exc:
-            logger.error("Web job %s timed out: %s", job_id, exc)
-            try:
-                add_job_step(job_id, f"Timed out: {exc}")
-            finally:
-                update_job(job_id, status="failed", progress="Timed out", error=str(exc))
         except Exception as exc:
-            logger.exception("Web job %s failed", job_id)
+            logger.exception("Web job %s failed before processing attempts completed", job_id)
+            captions = fallback_captions(job["styles"])
             try:
-                add_job_step(job_id, f"Failed: {exc}")
-            finally:
-                update_job(job_id, status="failed", progress="Failed", error=str(exc))
+                add_job_step(job_id, f"Using local fallback after error: {exc}")
+                update_job(
+                    job_id,
+                    status="completed",
+                    progress="Complete with fallback",
+                    captions=captions,
+                    commentary=build_commentary_timeline(captions, job["styles"], 8.0),
+                    duration=0.0,
+                    video_ready=False,
+                    canonical={},
+                    frames=[],
+                    fallback_used=True,
+                    error=str(exc),
+                )
+            except Exception:
+                logger.exception("Web job %s could not persist fallback result", job_id)
+        finally:
+            release_job(client_ip)
+            with quota_lock:
+                job_clients.pop(job_id, None)
+
+    @web_app.get("/health")
+    def health_check() -> dict[str, str]:
+        return {"status": "ok"}
 
     @web_app.post("/api/jobs", response_model=JobCreated)
-    def create_job(request: JobRequest) -> JobCreated:
-        styles = normalize_styles(request.styles)
-        job_id = uuid.uuid4().hex[:12]
-        job = {
-            "job_id": job_id,
-            "status": "queued",
-            "progress": "Queued",
-            "video_url": str(request.video_url),
-            "styles": styles,
-            "created_at": utc_now(),
-            "updated_at": utc_now(),
-            "captions": {},
-            "commentary": [],
-            "steps": [{"time": utc_now(), "message": "Queued"}],
-            "video_ready": False,
-        }
+    def create_job(job_request: JobRequest, request: Request) -> JobCreated:
+        styles = normalize_styles(job_request.styles)
+        video_url = str(job_request.video_url)
         with jobs_lock:
-            write_job(params.job_dir, job)
-        executor.submit(run_job, job_id)
+            existing = find_job_by_request_id(params.job_dir, job_request.request_id)
+        if existing is not None:
+            return JobCreated(job_id=existing["job_id"], status=existing["status"])
+        try:
+            Downloader.validate_url(video_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        client_ip = request.client.host if request.client else "unknown"
+        job_id = ""
+        try:
+            with jobs_lock:
+                existing = find_job_by_request_id(params.job_dir, job_request.request_id)
+                if existing is not None:
+                    return JobCreated(job_id=existing["job_id"], status=existing["status"])
+                reserve_job(client_ip)
+                job_id = uuid.uuid4().hex[:12]
+                job = {
+                    "job_id": job_id,
+                    "request_id": job_request.request_id,
+                    "status": "queued",
+                    "progress": "Queued",
+                    "video_url": video_url,
+                    "styles": styles,
+                    "use_lora": job_request.use_lora,
+                    "unrepeated_topic": job_request.unrepeated_topic,
+                    "created_at": utc_now(),
+                    "updated_at": utc_now(),
+                    "captions": {},
+                    "commentary": [],
+                    "steps": [{"time": utc_now(), "message": "Queued"}],
+                    "video_ready": False,
+                    "attempt": 0,
+                    "max_attempts": MAX_JOB_ATTEMPTS,
+                    "fallback_used": False,
+                }
+                write_job(params.job_dir, job)
+            with quota_lock:
+                job_clients[job_id] = client_ip
+            executor.submit(run_job, job_id)
+        except Exception:
+            if job_id:
+                release_job(client_ip)
+            with quota_lock:
+                job_clients.pop(job_id, None)
+            with jobs_lock:
+                if job_id:
+                    job_path(params.job_dir, job_id).unlink(missing_ok=True)
+            raise
         return JobCreated(job_id=job_id, status=job["status"])
 
     @web_app.get("/api/dragons")
@@ -265,6 +467,13 @@ def create_app(
                     for anim_set in animations
                 ]
         return profiles
+
+    @web_app.get("/api/dragons/quick-chat")
+    def get_dragon_quick_chat(
+        limit: int = Query(default=200, ge=1, le=500),
+    ) -> dict[str, dict[str, list[str]]]:
+        messages = load_quick_chat_messages(params.assets_dir)
+        return sample_quick_chat_messages(messages, limit)
 
     @web_app.get("/api/jobs/{job_id}")
     def get_job(job_id: str) -> dict[str, Any]:
@@ -287,19 +496,6 @@ def create_app(
         if not video_path.exists():
             raise HTTPException(status_code=404, detail="Video is not ready")
         return FileResponse(video_path, media_type="video/mp4")
-
-    @web_app.get("/@fs/{file_path:path}", response_class=PlainTextResponse)
-    def read_project_marker(file_path: str) -> str:
-        path = Path("/") / file_path
-        try:
-            resolved = path.resolve()
-            resolved.relative_to(params.project_root)
-        except ValueError:
-            raise HTTPException(status_code=404, detail="File not found")
-
-        if not resolved.is_file():
-            raise HTTPException(status_code=404, detail="File not found")
-        return resolved.read_text()
 
     work_dir = params.project_root / "work"
     ensure_dir(work_dir)
