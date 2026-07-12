@@ -119,7 +119,7 @@ class CommentingFakeCaptionGenerator(FakeCaptionGenerator):
         self.comment_response = comment_response
         self.comment_calls = 0
 
-    def _call_openai_compatible(self, system, user, temperature=1.0, max_tokens=None):
+    def _call_openai_compatible(self, system, user, temperature=1.0, max_tokens=None, model=None):
         self.comment_calls += 1
         if self.comment_response:
             return self.comment_response

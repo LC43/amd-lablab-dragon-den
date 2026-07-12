@@ -57,6 +57,7 @@ class DragonBCaptionGenerator:
         model: str = "gpt-4o-mini",
         validator: Optional[CaptionValidator] = None,
         revision_attempts: int = 0,
+        lora_models: dict[str, str] = {},
     ):
         self.backend = backend
         self.api_key = api_key or self._api_key_from_env()
@@ -64,6 +65,7 @@ class DragonBCaptionGenerator:
         self.model = model
         self.validator = validator
         self.revision_attempts = revision_attempts
+        self.lora_models = lora_models
 
     def generate_all(
         self,
@@ -98,6 +100,9 @@ class DragonBCaptionGenerator:
                 continue
             styles.append(style)
         return styles or ALL_STYLES
+
+    def _model_for_style(self, style: StyleDefinition) -> str:
+        return self.lora_models.get(style.key, self.model)
 
     def _generate_with_validation(
         self,
@@ -236,6 +241,7 @@ class DragonBCaptionGenerator:
                     user_prompt,
                     temperature=1.0,
                     max_tokens=560,
+                    model=self._model_for_style(commenter_style),
                 )
             elif self.backend == "ollama":
                 comment = self._call_ollama(
@@ -345,7 +351,7 @@ class DragonBCaptionGenerator:
         )
 
         if self.backend in ("openai", "fireworks"):
-            return self._call_openai_compatible(system_prompt, user_prompt, temperature=1.0)
+            return self._call_openai_compatible(system_prompt, user_prompt, temperature=1.0, model=self._model_for_style(style))
         elif self.backend == "ollama":
             return self._call_ollama(system_prompt, user_prompt, temperature=1.0)
         else:
@@ -368,6 +374,7 @@ class DragonBCaptionGenerator:
                 user_prompt,
                 temperature=1.0,
                 max_tokens=1024 if self.backend == "fireworks" else 240,
+                model=self._model_for_style(style),
             )
         if self.backend == "ollama":
             return self._call_ollama(system_prompt, user_prompt, temperature=1.0)
@@ -390,7 +397,7 @@ class DragonBCaptionGenerator:
         )
 
         if self.backend in ("openai", "fireworks"):
-            return self._call_openai_compatible(system_prompt, user_prompt, temperature=1.0)
+            return self._call_openai_compatible(system_prompt, user_prompt, temperature=1.0, model=self._model_for_style(style))
         if self.backend == "ollama":
             return self._call_ollama(system_prompt, user_prompt, temperature=1.0)
         raise ValueError(f"Unknown backend: {self.backend}")
@@ -404,12 +411,34 @@ class DragonBCaptionGenerator:
         user: str,
         temperature: float = 1.0,
         max_tokens: int | None = None,
+        model: str | None = None,
     ) -> str:
         from openai import OpenAI
 
         client = OpenAI(api_key=self.api_key, base_url=self.base_url)
+        resolved = model or self.model
+        try:
+            return self._do_openai_compatible_call(client, resolved, system, user, temperature, max_tokens)
+        except Exception:
+            if resolved != self.model:
+                logger.warning(
+                    "Model %s failed, falling back to %s",
+                    resolved, self.model,
+                )
+                return self._do_openai_compatible_call(client, self.model, system, user, temperature, max_tokens)
+            raise
+
+    def _do_openai_compatible_call(
+        self,
+        client,
+        model: str,
+        system: str,
+        user: str,
+        temperature: float,
+        max_tokens: int | None,
+    ) -> str:
         response = client.chat.completions.create(
-            model=self.model,
+            model=model,
             messages=[
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
@@ -422,7 +451,7 @@ class DragonBCaptionGenerator:
         if not content:
             logger.warning(
                 "Empty caption response from model=%s backend=%s response_id=%s finish_reason=%s",
-                self.model,
+                model,
                 self.backend,
                 getattr(response, "id", None),
                 getattr(choice, "finish_reason", None),

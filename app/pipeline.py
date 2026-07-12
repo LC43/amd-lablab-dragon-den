@@ -67,6 +67,7 @@ class Pipeline:
             model=config.llm_model,
             validator=validator,
             revision_attempts=config.caption_revision_attempts,
+            lora_models=config.lora_models,
         )
 
     def process_task(

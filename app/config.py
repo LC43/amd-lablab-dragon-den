@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -59,6 +60,7 @@ class Config:
     validation_model: str = "accounts/fireworks/models/deepseek-v4-pro"
     validation_min_score: int = 4
     caption_revision_attempts: int = 1
+    lora_models: dict[str, str] = field(default_factory=dict)
 
     max_workers: int = 4
     download_retries: int = 3
@@ -121,6 +123,14 @@ class Config:
             config.validation_base_url = config.validation_base_url or fireworks_base_url
             if fireworks_validation_model:
                 config.validation_model = fireworks_validation_model
+
+        lora_raw = os.environ.get("LORA_MODELS", "")
+        if lora_raw:
+            try:
+                config.lora_models = json.loads(lora_raw)
+            except json.JSONDecodeError:
+                import logging
+                logging.getLogger("app").warning("Failed to parse LORA_MODELS env var, ignoring")
 
         return config
 
