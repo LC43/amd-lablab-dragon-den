@@ -1,15 +1,15 @@
 from __future__ import annotations
 
 import base64
-import json
 import os
+import re
 from pathlib import Path
 from typing import Any, Optional
 
 from app.cache import DiskCache
+from app.graph import ObservationGraph
 from app.logger import logger
-from app.prompts import DRAGON_A_SYSTEM, DRAGON_A_USER
-from app.utils import extract_json_object
+from app.prompts import DRAGON_A_FRAME_SYSTEM, DRAGON_A_FRAME_USER
 
 
 class DragonAVision:
@@ -27,9 +27,8 @@ class DragonAVision:
         self.api_key = api_key or self._api_key_from_env()
         self.base_url = base_url or self._base_url_from_env()
         self.model = model
-        # review_model is used for the text-only JSON correction pass.
-        # It should be a fast non-reasoning model that honours json_object mode.
-        # Falls back to the vision model if not specified.
+        # Kept for config/backward compatibility; per-frame analysis no longer
+        # asks a review model to produce the final JSON.
         self.review_model = review_model or model
         self.cache = cache
         self.detail = detail
@@ -40,40 +39,21 @@ class DragonAVision:
 
     def analyze_frames(self, frames: list[Path]) -> dict[str, Any]:
         cache_key = self._cache_key(frames)
-        candidate_json = None
 
         if self.cache:
             cached = self.cache.get_json(cache_key)
             if cached is not None:
                 if isinstance(cached, dict) and cached.get("reviewed") is True:
-                    logger.info("Using cached reviewed vision result for %d frames", len(frames))
+                    logger.info("Using cached deterministic vision result for %d frames", len(frames))
                     return cached["result"]
                 else:
-                    logger.info("Found cached raw vision result for %d frames, running review", len(frames))
-                    candidate_json = cached if "subjects" in cached else None
+                    logger.info("Found cached legacy vision result for %d frames", len(frames))
+                    if isinstance(cached, dict) and "subjects" in cached:
+                        self.cache.set_json(cache_key, {"reviewed": True, "result": cached})
+                        return cached
 
-        if candidate_json is None:
-            if self.backend in ("openai", "fireworks"):
-                candidate_json = self._call_openai_compatible(frames)
-            elif self.backend == "ollama":
-                candidate_json = self._call_ollama(frames)
-            else:
-                raise ValueError(f"Unknown vision backend: {self.backend}")
-
-        try:
-            if self.backend in ("openai", "fireworks"):
-                reviewed_result = self._review_openai_compatible(frames, candidate_json)
-            elif self.backend == "ollama":
-                reviewed_result = self._review_ollama(frames, candidate_json)
-            else:
-                reviewed_result = candidate_json
-        except Exception as exc:
-            logger.warning(
-                "Review pass failed for %d frames (%s); using raw analysis result",
-                len(frames),
-                exc,
-            )
-            reviewed_result = candidate_json
+        frame_results = [self._analyze_single_frame(frame) for frame in frames]
+        reviewed_result = self._merge_frame_results(frame_results)
 
         if self.cache:
             self.cache.set_json(cache_key, {"reviewed": True, "result": reviewed_result})
@@ -88,61 +68,81 @@ class DragonAVision:
         return f"vision_{hashlib.md5(names.encode()).hexdigest()[:12]}"
 
     def _call_openai_compatible(self, frames: list[Path]) -> dict[str, Any]:
+        frame_results = [self._analyze_single_frame(frame) for frame in frames]
+        return self._merge_frame_results(frame_results)
+
+    def _analyze_single_frame(self, frame: Path) -> dict[str, Any]:
+        for attempt in range(2):
+            try:
+                if self.backend in ("openai", "fireworks"):
+                    text = self._call_openai_compatible_frame(frame)
+                elif self.backend == "ollama":
+                    text = self._call_ollama_frame(frame)
+                else:
+                    raise ValueError(f"Unknown vision backend: {self.backend}")
+                parsed = self._parse_frame_analysis(text, frame)
+                return self._normalize_frame_analysis(parsed)
+            except Exception as exc:
+                if attempt == 0:
+                    logger.warning("Frame analysis parse failed for %s; retrying once (%s)", frame, exc)
+                    continue
+                logger.warning("Frame analysis failed for %s; using empty observation (%s)", frame, exc)
+                return self._empty_vision_result(frame)
+
+        return self._empty_vision_result(frame)
+
+    def _call_openai_compatible_frame(self, frame: Path) -> str:
         from openai import OpenAI
 
         client = OpenAI(api_key=self.api_key, base_url=self.base_url)
 
-        content = [{"type": "text", "text": DRAGON_A_USER.format(
-            count=len(frames),
-            indices=[f.stem for f in frames],
-        )}]
-
-        for f in frames:
-            b64 = self._encode_image(f)
-            content.append({
+        b64 = self._encode_image(frame)
+        content = [
+            {"type": "text", "text": DRAGON_A_FRAME_USER.format(frame_id=frame.stem)},
+            {
                 "type": "image_url",
-                "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "low"},
-            })
+                "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": self.detail},
+            },
+        ]
 
         request_kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": DRAGON_A_SYSTEM},
+                {"role": "system", "content": DRAGON_A_FRAME_SYSTEM},
                 {"role": "user", "content": content},
             ],
             "temperature": 0,
-            "max_tokens": 4000,
+            "max_tokens": 1200,
         }
-        if self.backend in ("openai", "fireworks"):
-            request_kwargs["response_format"] = {"type": "json_object"}
 
         response = client.chat.completions.create(**request_kwargs)
         text = (response.choices[0].message.content or "").strip()
         if not text:
             raise RuntimeError("Vision model returned empty content")
-        return extract_json_object(text)
+        return text
 
     def _call_ollama(self, frames: list[Path]) -> dict[str, Any]:
+        frame_results = [self._analyze_single_frame(frame) for frame in frames]
+        return self._merge_frame_results(frame_results)
+
+    def _call_ollama_frame(self, frame: Path) -> str:
         import httpx
 
         base = self.base_url or os.environ.get("OLLAMA_HOST", "http://localhost:11434")
         url = f"{base.rstrip('/')}/api/chat"
 
-        messages = [{"role": "system", "content": DRAGON_A_SYSTEM}]
-        user_content = []
-
-        user_content.append({
+        user_content = [{
             "type": "text",
-            "text": DRAGON_A_USER.format(count=len(frames), indices=[f.stem for f in frames]),
-        })
-        for f in frames:
-            b64 = self._encode_image(f)
-            user_content.append({
-                "type": "image",
-                "image": b64,
-            })
+            "text": DRAGON_A_FRAME_USER.format(frame_id=frame.stem),
+        }, {
+            "type": "image",
+            "image": self._encode_image(frame),
+        }]
 
-        messages.append({"role": "user", "content": user_content})
+        messages = [
+            {"role": "system", "content": DRAGON_A_FRAME_SYSTEM},
+            {"role": "user", "content": user_content},
+        ]
 
         payload = {
             "model": self.model,
@@ -154,85 +154,196 @@ class DragonAVision:
         resp = httpx.post(url, json=payload, timeout=120)
         resp.raise_for_status()
         data = resp.json()
-        return extract_json_object(data["message"]["content"])
+        return (data["message"]["content"] or "").strip()
 
-    def _review_openai_compatible(self, frames: list[Path], candidate_json: dict[str, Any]) -> dict[str, Any]:
-        from openai import OpenAI
-        from app.prompts import DRAGON_A_REVIEW_SYSTEM, DRAGON_A_REVIEW_USER
+    def _parse_frame_analysis(self, text: str, frame: Path) -> dict[str, Any]:
+        block = self._extract_frame_block(text)
+        fields: dict[str, str] = {}
 
-        client = OpenAI(api_key=self.api_key, base_url=self.base_url)
+        for raw_line in block.splitlines():
+            line = raw_line.strip()
+            if not line or line in {"BEGIN_FRAME_ANALYSIS", "END_FRAME_ANALYSIS"}:
+                continue
+            if ":" not in line:
+                continue
+            key, value = line.split(":", 1)
+            key = key.strip().upper()
+            if key in {
+                "FRAME",
+                "SUBJECTS",
+                "ACTIONS",
+                "SETTING",
+                "INDOOR",
+                "WEATHER",
+                "LIGHTING",
+                "OBJECTS",
+                "OCR_TEXT",
+                "EVENTS",
+                "CAMERA_MOVEMENT",
+                "CAMERA_ANGLE",
+            }:
+                fields[key] = value.strip()
 
-        logger.info("Review pass using model=%s for %d frames with detail=%s", self.review_model, len(frames), self.detail)
-        user_text = DRAGON_A_REVIEW_USER.format(
-            count=len(frames),
-            indices=[f.stem for f in frames],
-            candidate_json=json.dumps(candidate_json, indent=2),
-        )
+        if not fields:
+            raise ValueError("No tagged frame analysis fields found")
 
-        content = [{"type": "text", "text": user_text}]
-        for f in frames:
-            b64 = self._encode_image(f)
-            content.append({
-                "type": "image_url",
-                "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": self.detail},
-            })
+        return {
+            "frame": fields.get("FRAME") or frame.stem,
+            "frame_number": self._frame_number(frame),
+            "subjects": self._parse_subjects(fields.get("SUBJECTS", "")),
+            "actions": self._parse_actions(fields.get("ACTIONS", "")),
+            "setting": self._none_to_empty(fields.get("SETTING", "")),
+            "indoor": self._parse_bool(fields.get("INDOOR", "")),
+            "weather": self._none_to_null(fields.get("WEATHER", "")),
+            "lighting": self._none_to_empty(fields.get("LIGHTING", "")) or "unknown",
+            "objects": self._parse_objects(fields.get("OBJECTS", "")),
+            "ocr_text": self._parse_text_list(fields.get("OCR_TEXT", "")),
+            "events": self._parse_text_list(fields.get("EVENTS", "")),
+            "camera_movement": self._none_to_empty(fields.get("CAMERA_MOVEMENT", "")) or "unknown",
+            "camera_angle": self._none_to_empty(fields.get("CAMERA_ANGLE", "")) or "unknown",
+        }
 
-        request_kwargs: dict[str, Any] = {
-            "model": self.review_model,
-            "messages": [
-                {"role": "system", "content": DRAGON_A_REVIEW_SYSTEM},
-                {"role": "user", "content": content},
+    def _extract_frame_block(self, text: str) -> str:
+        start = text.find("BEGIN_FRAME_ANALYSIS")
+        end = text.find("END_FRAME_ANALYSIS")
+        if start != -1 and end != -1 and end > start:
+            return text[start:end + len("END_FRAME_ANALYSIS")]
+        return text.strip()
+
+    def _normalize_frame_analysis(self, parsed: dict[str, Any]) -> dict[str, Any]:
+        frame_number = parsed["frame_number"]
+        return {
+            "subjects": parsed["subjects"],
+            "actions": parsed["actions"],
+            "environment": {
+                "setting": parsed["setting"],
+                "indoor": parsed["indoor"],
+                "weather": parsed["weather"],
+                "lighting": parsed["lighting"],
+            },
+            "objects": parsed["objects"],
+            "ocr_text": parsed["ocr_text"],
+            "events": [
+                {"description": description, "frames": [frame_number]}
+                for description in parsed["events"]
             ],
-            "temperature": 0,
-            "max_tokens": 16000,
+            "camera": {
+                "movement": parsed["camera_movement"],
+                "angle": parsed["camera_angle"],
+            },
         }
-        if self.backend in ("openai", "fireworks"):
-            request_kwargs["response_format"] = {"type": "json_object"}
 
-        response = client.chat.completions.create(**request_kwargs)
-        text = (response.choices[0].message.content or "").strip()
-        if not text:
-            raise RuntimeError("Vision model review returned empty content")
-        return extract_json_object(text)
+    def _merge_frame_results(self, frame_results: list[dict[str, Any]]) -> dict[str, Any]:
+        merged = ObservationGraph()
+        for result in frame_results:
+            merged.merge(ObservationGraph.from_vision_result(result))
+        return merged.to_canonical_json()
 
-    def _review_ollama(self, frames: list[Path], candidate_json: dict[str, Any]) -> dict[str, Any]:
-        import httpx
-        from app.prompts import DRAGON_A_REVIEW_SYSTEM, DRAGON_A_REVIEW_USER
+    def _empty_vision_result(self, frame: Path) -> dict[str, Any]:
+        return {
+            "subjects": [],
+            "actions": [],
+            "environment": {
+                "setting": "",
+                "indoor": None,
+                "weather": None,
+                "lighting": "unknown",
+            },
+            "objects": [],
+            "ocr_text": [],
+            "events": [],
+            "camera": {"movement": "unknown", "angle": "unknown"},
+        }
 
-        base = self.base_url or os.environ.get("OLLAMA_HOST", "http://localhost:11434")
-        url = f"{base.rstrip('/')}/api/chat"
-
-        messages = [{"role": "system", "content": DRAGON_A_REVIEW_SYSTEM}]
-        user_content = []
-
-        user_content.append({
-            "type": "text",
-            "text": DRAGON_A_REVIEW_USER.format(
-                count=len(frames),
-                indices=[f.stem for f in frames],
-                candidate_json=json.dumps(candidate_json, indent=2),
-            ),
-        })
-        for f in frames:
-            b64 = self._encode_image(f)
-            user_content.append({
-                "type": "image",
-                "image": b64,
+    def _parse_subjects(self, value: str) -> list[dict[str, Any]]:
+        subjects = []
+        for item in self._split_items(value):
+            parts = [part.strip() for part in item.split("|")]
+            if not parts or not parts[0]:
+                continue
+            subjects.append({
+                "name": parts[0],
+                "count": self._parse_int(parts[1]) if len(parts) > 1 else 1,
+                "attributes": self._split_csv(parts[2]) if len(parts) > 2 else [],
             })
+        return subjects
 
-        messages.append({"role": "user", "content": user_content})
+    def _parse_actions(self, value: str) -> list[dict[str, Any]]:
+        actions = []
+        for item in self._split_items(value):
+            parts = [part.strip() for part in item.split("|")]
+            if len(parts) < 2 or not parts[0] or not parts[1]:
+                continue
+            target = parts[2] if len(parts) > 2 else None
+            actions.append({
+                "subject": parts[0],
+                "action": parts[1],
+                "target": self._none_to_null(target or ""),
+            })
+        return actions
 
-        payload = {
-            "model": self.model,
-            "messages": messages,
-            "stream": False,
-            "options": {"temperature": 0},
-        }
+    def _parse_objects(self, value: str) -> list[dict[str, Any]]:
+        objects = []
+        for item in self._split_items(value):
+            parts = [part.strip() for part in item.split("|")]
+            if not parts or not parts[0]:
+                continue
+            objects.append({
+                "name": parts[0],
+                "count": self._parse_int(parts[1]) if len(parts) > 1 else 1,
+            })
+        return objects
 
-        resp = httpx.post(url, json=payload, timeout=120)
-        resp.raise_for_status()
-        data = resp.json()
-        return extract_json_object(data["message"]["content"])
+    def _parse_text_list(self, value: str) -> list[str]:
+        return self._split_items(value)
+
+    def _split_items(self, value: str) -> list[str]:
+        value = value.strip()
+        if not value or value.lower() in {"none", "null", "n/a", "unknown"}:
+            return []
+        return [
+            item.strip()
+            for item in value.split(";")
+            if item.strip() and item.strip().lower() not in {"none", "null", "n/a"}
+        ]
+
+    def _split_csv(self, value: str) -> list[str]:
+        value = value.strip()
+        if not value or value.lower() in {"none", "null", "n/a", "unknown"}:
+            return []
+        return [item.strip() for item in value.split(",") if item.strip()]
+
+    def _parse_int(self, value: str) -> int:
+        match = re.search(r"\d+", value)
+        if match:
+            return max(1, int(match.group()))
+        return 1
+
+    def _parse_bool(self, value: str) -> Optional[bool]:
+        normalized = value.strip().lower()
+        if normalized == "true":
+            return True
+        if normalized == "false":
+            return False
+        return None
+
+    def _none_to_null(self, value: str) -> Optional[str]:
+        cleaned = value.strip()
+        if not cleaned or cleaned.lower() in {"none", "null", "n/a", "unknown"}:
+            return None
+        return cleaned
+
+    def _none_to_empty(self, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or cleaned.lower() in {"none", "null", "n/a"}:
+            return ""
+        return cleaned
+
+    def _frame_number(self, frame: Path) -> int:
+        match = re.search(r"(\d+)$", frame.stem)
+        if match:
+            return int(match.group(1))
+        return 0
 
     def _api_key_from_env(self) -> str:
         if self.backend == "fireworks":
@@ -278,4 +389,3 @@ class DragonAVision:
             
         results = self._apply_cross_batch_ocr_check(results)
         return results
-
