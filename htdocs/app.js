@@ -123,7 +123,7 @@ function renderDragonOptions(profiles) {
 
 async function loadDragonProfiles() {
   try {
-    const response = await fetch("/api/dragons");
+    const response = await fetch(BASE_URL + "/api/dragons");
     if (!response.ok) {
       throw new Error("Could not load dragon profiles.");
     }
@@ -201,7 +201,7 @@ function animateDragon(style) {
       return;
     }
     image.src = frames[frameIndex];
-  }, 140);
+  }, 300);
   dragonAnimationTimers.set(style, timer);
 }
 
@@ -480,7 +480,7 @@ function syncChat() {
 }
 
 async function pollJob(jobId) {
-  const response = await fetch(`/api/jobs/${jobId}`);
+  const response = await fetch(`${BASE_URL}/api/jobs/${jobId}`);
   if (!response.ok) {
     throw new Error("Could not fetch job status.");
   }
@@ -571,7 +571,7 @@ form.addEventListener("submit", async (event) => {
   analysisJson.textContent = "";
 
   try {
-    const response = await fetch("/api/jobs", {
+    const response = await fetch(BASE_URL + "/api/jobs", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({

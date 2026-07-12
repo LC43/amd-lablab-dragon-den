@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -20,6 +21,9 @@ from app.logger import logger, setup_logger
 from app.pipeline import Pipeline
 from app.styles import get_style_names, get_style_profiles
 from app.utils import ensure_dir, load_json, save_json
+
+
+BASE_URL = os.environ.get("BASE_URL", "").rstrip("/")
 
 
 class JobExecutor(Protocol):
@@ -243,7 +247,18 @@ def create_app(
 
     @web_app.get("/api/dragons")
     def get_dragons() -> list[dict[str, Any]]:
-        return get_style_profiles()
+        profiles = get_style_profiles()
+        for profile in profiles:
+            img = profile.get("profile_image", "")
+            if img:
+                profile["profile_image"] = BASE_URL + img
+            animations = profile.get("animations", [])
+            if animations:
+                profile["animations"] = [
+                    [BASE_URL + frame for frame in anim_set]
+                    for anim_set in animations
+                ]
+        return profiles
 
     @web_app.get("/api/jobs/{job_id}")
     def get_job(job_id: str) -> dict[str, Any]:
@@ -251,7 +266,7 @@ def create_app(
         if job is None:
             raise HTTPException(status_code=404, detail="Job not found")
         if job.get("video_ready"):
-            job["playback_url"] = f"/api/jobs/{job_id}/video"
+            job["playback_url"] = f"{BASE_URL}/api/jobs/{job_id}/video"
         return job
 
     @web_app.get("/api/jobs/{job_id}/video")
