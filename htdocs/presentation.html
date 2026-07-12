@@ -4,8 +4,8 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Dragon Commentary Studio — AMD AI Hackathon</title>
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/reveal.css">
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/theme/dracula.css">
+    <link rel="stylesheet" href="/assets/css/reveal.css">
+    <link rel="stylesheet" href="/assets/css/dracula.css">
     <style>
       :root {
         --dragon-gold: #f3b33d;
@@ -598,7 +598,7 @@
               <div style="background:rgba(126,213,111,0.08);border:1px solid var(--dragon-green);border-radius:6px;padding:8px 14px;font-size:0.7rem;">
                 <strong style="color:var(--dragon-green);">Pipeline Phase A</strong><br>
                 kimi-k2p6 &mdash; Vision Analysis<br>
-                <small>Low-detail &rarr; High-detail review</small>
+                <small>Single-frame facts &rarr; deterministic JSON</small>
               </div>
               <div style="font-size:1.2rem;color:var(--muted);align-self:center;">+</div>
               <div style="background:rgba(188,140,255,0.08);border:1px solid #bc8cff;border-radius:6px;padding:8px 14px;font-size:0.7rem;">
@@ -621,8 +621,8 @@
           <div class="cols" style="margin-top:8px;gap:10px;font-size:0.65rem;">
             <div>
               <h4>Phase A &mdash; kimi-k2p6 (Vision)</h4>
-              <p>Extracts structured JSON (subjects, actions, objects, OCR, camera movement) from representative video frames. Dual-pass: low-detail analysis &rarr; high-detail review with same model.</p>
-              <p style="margin-top:4px;"><strong>Boundary Checks:</strong> Evidence-grounded dual-pass review + cross-batch OCR hallucination filter.</p>
+              <p>Analyzes one representative frame per call and returns constrained tagged facts: subjects, actions, objects, OCR, camera movement, and scene details. Python deterministically normalizes and merges those facts into canonical JSON.</p>
+              <p style="margin-top:4px;"><strong>Boundary Checks:</strong> Single-frame no-bleed analysis + deterministic schema construction + cross-batch OCR hallucination filter.</p>
             </div>
             <div>
               <h4>Phase B &mdash; deepseek-v4-pro (Text)</h4>
@@ -642,8 +642,8 @@
           <div class="feature-grid">
             <div class="feature-card">
               <div class="icon">&#x1F50D;</div>
-              <h4>Dual-Pass Vision Review</h4>
-              <p>Low-detail pass extracts candidate observations; high-detail second pass reviews and corrects OCR, subjects, and scene details. Reduces hallucinations significantly.</p>
+              <h4>Per-Frame Vision Boundary</h4>
+              <p>Each selected frame is analyzed independently. The VLM returns tagged facts only; deterministic code builds the final JSON so reasoning text cannot corrupt the schema.</p>
             </div>
             <div class="feature-card">
               <div class="icon">&#x2712;&#xFE0F;</div>
@@ -723,11 +723,12 @@
           <h2>Hallucination Guard System</h2>
           <div class="cols">
             <div>
-              <h4>Evidence-Grounded Dual-Pass Vision</h4>
+              <h4>Single-Frame Deterministic Vision</h4>
               <ol style="font-size:0.7rem;line-height:1.5;">
-                <li><strong>Candidate Pass</strong> &mdash; Low-detail image analysis extracts initial observations and OCR</li>
-                <li><strong>Review Pass</strong> &mdash; High-detail images + candidate JSON are re-examined; OCR is verified against actual pixel content</li>
-                <li><strong>Correction</strong> &mdash; Errors in subjects, actions, and text are corrected before finalizing</li>
+                <li><strong>One frame per call</strong> &mdash; no cross-frame context or identity bleed</li>
+                <li><strong>Tagged facts</strong> &mdash; subjects, actions, objects, OCR, scene, and camera fields</li>
+                <li><strong>Deterministic normalization</strong> &mdash; Python maps facts into the canonical JSON schema</li>
+                <li><strong>Frame fallback</strong> &mdash; malformed analysis retries once, then becomes an empty observation</li>
               </ol>
               <h4 style="margin-top:10px;">Cross-Batch OCR Consensus</h4>
               <ol style="font-size:0.7rem;line-height:1.5;">
@@ -741,12 +742,12 @@
               <div style="background:rgba(243,179,61,0.06);border:1px solid var(--dragon-gold);border-radius:8px;padding:14px;text-align:center;">
                 <p style="font-size:2.2rem;margin:0;">&#x1F6E1;&#xFE0F;</p>
                 <p style="font-size:0.75rem;margin:4px 0 0;color:var(--dragon-gold);font-weight:700;">Before</p>
-                <p style="font-size:0.65rem;margin:2px 0;color:var(--muted);">Raw vision often hallucinates text and objects</p>
+                <p style="font-size:0.65rem;margin:2px 0;color:var(--muted);">Batch JSON prompts can spill reasoning text or hallucinated aggregation</p>
                 <p style="font-size:0.75rem;margin:10px 0 0;color:var(--dragon-green);font-weight:700;">After</p>
-                <p style="font-size:0.65rem;margin:2px 0;color:var(--muted);">Dual-pass + cross-batch filter removes hallucinated content</p>
+                <p style="font-size:0.65rem;margin:2px 0;color:var(--muted);">Per-frame facts + deterministic merge keep the final JSON controlled</p>
               </div>
               <div style="margin-top:8px;background:var(--bg-card);border:1px solid var(--border);border-radius:8px;padding:10px;">
-                <p style="font-size:0.6rem;margin:0;color:var(--muted);">7 unit tests covering dual-pass analysis, cache migration, OCR cross-batch filter, JSON repair, and frame scaling</p>
+                <p style="font-size:0.6rem;margin:0;color:var(--muted);">11 boundary tests covering per-frame analysis, tagged parsing, deterministic normalization, cache migration, OCR filtering, JSON repair, and frame scaling</p>
               </div>
             </div>
           </div>
@@ -771,7 +772,7 @@
             <div>
               <h4>Key Design Decisions</h4>
               <ul>
-                <li><strong>Separate understanding from style</strong> &mdash; Canonical JSON decouples visual analysis from caption generation, maximizing factual accuracy</li>
+                <li><strong>Separate perception from schema</strong> &mdash; VLMs describe single-frame facts; deterministic code owns canonical JSON construction</li>
                 <li><strong>Dragon personas</strong> &mdash; Rich markdown profiles plus categorized Modal quick-chat pools and animations loaded dynamically</li>
                 <li><strong>Cache-everything</strong> &mdash; Avoids redundant API calls; versioned migration for schema updates</li>
                 <li><strong>Adaptive frame scaling</strong> &mdash; Configurable resolution (1280px default) for optimal OCR quality vs API cost</li>
@@ -796,7 +797,7 @@ docker run --rm -v $(pwd)/input:/input -v $(pwd)/output:/output \
               <ul style="font-size:0.7rem;line-height:1.5;">
                 <li>Fully Dockerized AI agent for video captioning</li>
                 <li>Four distinct dragon personalities with rich profiles</li>
-                <li>Dual-pass vision system with hallucination guards</li>
+                <li>Per-frame vision system with deterministic JSON construction</li>
                 <li>Cross-batch OCR consensus filtering</li>
                 <li>Validation critic loop with weighted scoring and topic coverage</li>
                 <li>Interactive web UI with timed commentary overlay and Modal-powered intro/waiting chat</li>
