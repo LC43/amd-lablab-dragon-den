@@ -249,7 +249,7 @@ class TestDragonBoundary(unittest.TestCase):
 
 
 
-    @patch("subprocess.run")
+    @patch("app.extractor.Extractor._run")
     @patch("app.extractor.Extractor.get_duration", return_value=10.0)
     def test_extract_frames_custom_resolution_and_native(self, mock_get_duration, mock_run):
         from app.extractor import Extractor

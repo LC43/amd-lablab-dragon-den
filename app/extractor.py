@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import subprocess
+import os
+import signal
+import time
 from pathlib import Path
+from threading import Event
 from typing import Optional
 
 from app.logger import logger
@@ -9,9 +13,40 @@ from app.utils import check_ffmpeg, check_ffprobe, ensure_dir, format_timestamp
 
 
 class Extractor:
-    def __init__(self, work_dir: Path):
+    def __init__(self, work_dir: Path, cancel_event: Event | None = None):
         self.work_dir = ensure_dir(work_dir)
+        self.cancel_event = cancel_event
         self._check_deps()
+
+    def _run(self, cmd: list[str], timeout: int = 600) -> subprocess.CompletedProcess:
+        process = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        started = time.monotonic()
+        try:
+            while process.poll() is None:
+                if self.cancel_event and self.cancel_event.is_set():
+                    raise TimeoutError("Media processing cancelled")
+                if time.monotonic() - started > timeout:
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                time.sleep(0.1)
+            stdout, stderr = process.communicate()
+            if process.returncode:
+                raise subprocess.CalledProcessError(process.returncode, cmd, stdout, stderr)
+            return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
+        except BaseException:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+            raise
 
     def _check_deps(self) -> None:
         if not check_ffmpeg():
@@ -28,7 +63,7 @@ class Extractor:
             "-show_streams",
             str(video_path),
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        result = self._run(cmd)
         import json
         return json.loads(result.stdout)
 
@@ -68,7 +103,7 @@ class Extractor:
             "-y",
             pattern,
         ]
-        subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=600)
+        self._run(cmd)
 
         frames = sorted(output_dir.glob("frame_*.jpg"))
         logger.info("Extracted %d frames", len(frames))
@@ -95,7 +130,7 @@ class Extractor:
             "-y",
             str(output_path),
         ]
-        subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=600)
+        self._run(cmd)
 
         logger.info("Audio extracted: %s", output_path)
         return output_path

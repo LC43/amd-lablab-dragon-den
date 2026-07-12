@@ -5,6 +5,7 @@ import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from typing import Any, Callable, Optional
 
 from app.cache import DiskCache
@@ -28,13 +29,16 @@ class Pipeline:
         progress_callback: Optional[Callable[..., None]] = None,
     ):
         self.config = config
+        self.cancel_event = Event()
         self.cache = DiskCache(config.cache_dir, enabled=config.enable_caching)
         self.downloader = Downloader(
             config.cache_dir,
             retries=config.download_retries,
             timeout=config.download_timeout,
+            max_bytes=config.max_download_bytes,
+            cancel_event=self.cancel_event,
         )
-        self.extractor = Extractor(config.work_dir)
+        self.extractor = Extractor(config.work_dir, cancel_event=self.cancel_event)
         self.vision = DragonAVision(
             backend=config.vision_backend,
             api_key=config.vision_api_key,
@@ -68,6 +72,8 @@ class Pipeline:
             validator=validator,
             revision_attempts=config.caption_revision_attempts,
             lora_models=config.lora_models,
+            use_lora=config.use_lora,
+            unrepeated_topic=config.unrepeated_topic,
         )
 
     def process_task(
@@ -197,19 +203,23 @@ class Pipeline:
             logger.info("Task %s complete in %.1fs", task_id, time.time() - start_time)
             return result
 
-        with ThreadPoolExecutor(max_workers=1) as exec:
-            future = exec.submit(_run)
-            try:
-                return future.result(timeout=timeout)
-            except concurrent.futures.TimeoutError:
-                elapsed = time.time() - start_time
-                logger.error(
-                    "Task %s timed out after %.1fs (limit %ds)",
-                    task_id, elapsed, timeout,
-                )
-                raise TimeoutError(
-                    f"Task {task_id} exceeded maximum runtime of {timeout}s"
-                )
+        executor = ThreadPoolExecutor(max_workers=1)
+        future = executor.submit(_run)
+        try:
+            return future.result(timeout=timeout)
+        except concurrent.futures.TimeoutError:
+            elapsed = time.time() - start_time
+            self.cancel_event.set()
+            future.cancel()
+            logger.error(
+                "Task %s timed out after %.1fs (limit %ds)",
+                task_id, elapsed, timeout,
+            )
+            raise TimeoutError(
+                f"Task {task_id} exceeded maximum runtime of {timeout}s"
+            )
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     def cache_key_for_task(self, task: dict) -> str:
         payload = {
