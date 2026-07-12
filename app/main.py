@@ -38,8 +38,14 @@ def main() -> int:
     pipeline = Pipeline(config)
     results = pipeline.run(tasks)
 
+    # Strip internal fields — output must only have task_id + captions
+    clean = [
+        {"task_id": r["task_id"], "captions": r["captions"]}
+        for r in results
+    ]
+
     output_path = config.output_path
-    save_json(output_path, results)
+    save_json(output_path, clean)
     logger.info("Results written to %s", output_path)
     logger.info("All done. %d/%d tasks succeeded.", 
         sum(1 for r in results if "error" not in r), len(results))
