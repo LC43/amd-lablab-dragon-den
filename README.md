@@ -63,6 +63,9 @@ Override any model with these env vars:
 | `MAX_TOTAL_DURATION_SEC` | `600` | Hard timeout per task (10 min) |
 | `MAX_VISION_FRAMES` | `24` | Max frames sent to vision model |
 | `VISION_BATCH_SIZE` | `16` | Frames per vision API call |
+| `LORA_MODELS` | `{}` | JSON dict mapping style keys to LoRA model IDs (e.g. `{"formal":"ft-model-id"}`) |
+| `USE_LORA` | `false` | Enable per-style LoRA model routing (experimental); default uses base text model |
+| `UNREPEATED_TOPIC` | `false` | When enabled, non-formal dragons avoid repeating object/OCR topics already covered by another dragon |
 
 ## Input Format (`/input/tasks.json`)
 
@@ -91,6 +94,21 @@ Override any model with these env vars:
   }
 ]
 ```
+
+## Why This Matters — Caro5 Game Review
+
+This hackathon arrived at the perfect moment. I've been developing **Caro5**, a gomoku-like board game, and this captioning pipeline maps directly onto a **game review system**:
+
+| Hackathon Pipeline | Caro5 Review |
+|---|---|
+| Video frames | Board position snapshots |
+| Scene detection | Turn-by-turn move detection |
+| Vision analysis (kimi-k2p6) | Position evaluation (engine) |
+| Four dragon personalities | Multiple reviewer personas (formal coach, casual friend, rival) |
+| Validation critic loop | Analysis quality scoring |
+| Web UI with timed overlay | Interactive move-by-move review |
+
+The same architecture that watches a video and generates styled captions can watch a Caro5 game and generate styled commentary — teaching newcomers the fundamentals and helping seasoned players identify missed threats and better lines.
 
 ## Competition Rules
 
@@ -138,8 +156,9 @@ tasks.json → Downloader → FFmpeg → Scene Detection
 - **Dragon A (Vision)**: Two-model vision pipeline — **kimi-k2p6** for both initial analysis (low-detail) and review pass (high-detail). Extracts structured JSON (subjects, actions, objects, OCR, camera). Dual-pass + cross-batch OCR filter reduces hallucinations.
 - **Whisper**: Audio transcription via `faster-whisper`
 - **Merger**: Combines visual observations and audio transcript into a unified canonical JSON
-- **Dragon B (Text)**: **deepseek-v4-pro** generates styled captions (Trí Long, Lão Quân, Gemma Trí Tech, Du Rong) from the canonical JSON, with a validator/critic loop that retries low-quality outputs
-- **Validation**: Each caption is scored (0-5) by an LLM judge; captions below threshold are revised
+- **Dragon B (Text)**: **deepseek-v4-pro** (or per-style LoRA adapters) generates styled captions (Trí Long, Lão Quân, Gemma Trí Tech, Du Rong) from the canonical JSON. Each style can route to a dedicated fine-tuned LoRA model via the `LORA_MODELS` env var, with automatic fallback to the base text model.
+- **Validation**: Each caption is scored across 5 weighted dimensions (accuracy 35%, style_fit 25%, specificity 20%, hallucination_control 15%, completeness 5%) by an LLM judge; captions below threshold trigger revision with specific feedback. Non-formal dragons also share a covered-topic list for canonical objects and OCR text, so later reactions can avoid repeating the same visible detail.
+- **Web UI Quick Chat**: The local web UI samples Modal-generated intro/waiting lines per dragon. Each selected dragon speaks one intro at job start, then the chat switches to non-repeating markdown canned responses plus Modal waiting lines with speaker cooldowns to keep one dragon from dominating.
 - **Timeout**: Hard 10-minute limit enforced per task — `TimeoutError` with graceful failure
 
 ## Local Development (no Docker)
@@ -156,6 +175,27 @@ uvicorn app.web:app --reload --host 127.0.0.1 --port 5173
 
 Create a `.env` file in the project root with your `FIREWORKS_API_KEY` to power the pipeline outside Docker.
 
+## LoRA Fine-Tuning Pipeline
+
+Each dragon style can use a dedicated fine-tuned LoRA adapter trained on Qwen3-1.7B via Fireworks SFT API:
+
+| Style | LoRA Model ID |
+|---|---|
+| `formal` | `accounts/oak42000-.../models/ft-z5npxv9s-l12gp` |
+| `sarcastic` | `accounts/oak42000-.../models/ft-hrbnfpjn-sts6p` |
+| `humorous_tech` | `accounts/oak42000-.../models/ft-nt5fc352-ol5kf` |
+
+**Dataset generation pipeline** (`lora-ft/`):
+1. `generate_prompts.py` — 6,200 prompt variants across 6 categories
+2. `generate_data.py` — kimi-k2p6 generates in-character responses (11,200 total)
+3. `validate_data.py` — LLM judge rejects low-quality samples (< 7/10)
+4. `prepare_data.py` — Formats into OpenAI chat JSONL
+5. `finetune.py` — Submits to Fireworks SFT (rank 16, 3 epochs, lr 1e-4)
+
+Set `LORA_MODELS` in `.env` to route captions through fine-tuned adapters.
+
+The same Modal-generated training data also feeds the web UI quick-chat pool. `scripts/extract_modal_quick_chat.py` extracts clean `introduction` and `waiting` examples into `assets/dragons/quick_chat/modal_quick_chat.json`; `/api/dragons/quick-chat?limit=200` returns categorized samples per dragon on each page load. The browser shows one intro per selected dragon, then removes waiting/canned messages from its page-local pool as they are used. If a dragon speaks twice in a row, it cools down until the other selected dragons have spoken.
+
 ## Testing
 
 ```bash
@@ -170,6 +210,11 @@ pytest tests/ -v
 | `sarcastic` | Lão Quân | Dry, ironic, lightly mocking ancient dragon |
 | `humorous_tech` | Gemma Trí Tech | Funny, tech/programming references, dragoness engineer |
 | `humorous_non_tech` | Du Rong | Funny, everyday humour, young dragon with fake ancient wisdom |
+
+## Presentation & PDF Export
+
+The project includes a Reveal.js slide deck at `htdocs/presentation.html` covering the architecture, dragon personas, dataset pipeline, and key features.
+
 
 ## Project Structure
 
@@ -194,6 +239,7 @@ app/              # Core pipeline components
 ├── web.py        # FastAPI web server
 └── resources/    # Style reference examples
 assets/dragons/   # Dragon profiles, sprites, animations
+└── quick_chat/    # Modal-generated intro/waiting chat corpus
 htdocs/           # Web UI frontend
 tests/            # Test suite
 Dockerfile        # Competition build
