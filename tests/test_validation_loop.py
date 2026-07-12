@@ -158,14 +158,32 @@ class TopicDuplicateCaptionGenerator(DragonBCaptionGenerator):
 
 class ValidationLoopTests(unittest.TestCase):
     def test_accepts_caption_when_validation_passes(self):
+        progress_updates = []
+        def progress_cb(msg, updates=None):
+            if updates:
+                progress_updates.append(updates)
+
         validator = FakeValidator([ValidationResult(4, 4, 4)])
         generator = FakeCaptionGenerator(validator=validator, revision_attempts=1)
 
-        caption = generator._generate_with_validation({}, get_style_by_key("formal"))
+        caption = generator._generate_with_validation(
+            {},
+            get_style_by_key("formal"),
+            progress=progress_cb,
+        )
 
         self.assertEqual(caption, "A cat sits in the garden.")
         self.assertEqual(generator.revision_calls, 0)
         self.assertEqual(validator.calls, ["A cat sits in the garden."])
+        events = [
+            event
+            for update in progress_updates
+            for event in update.get("validation_events", [])
+        ]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["type"], "validation_result")
+        self.assertEqual(events[0]["status"], "passed")
+        self.assertEqual(events[0]["caption"], "A cat sits in the garden.")
 
     def test_revises_once_when_validation_fails_then_passes(self):
         validator = FakeValidator([
@@ -379,8 +397,11 @@ class ValidationLoopTests(unittest.TestCase):
 
     def test_dragon_comments_on_validation_failure(self):
         progress_messages = []
+        progress_updates = []
         def progress_cb(msg, updates=None):
             progress_messages.append(msg)
+            if updates:
+                progress_updates.append(updates)
 
         validator = FakeValidator([
             ValidationResult(2, 4, 4, "wrong tone"),
@@ -411,6 +432,19 @@ class ValidationLoopTests(unittest.TestCase):
         comment_msg = progress_messages[comment_msg_idx]
         self.assertTrue(comment_msg.startswith("["))
         self.assertIn("]", comment_msg)
+        events = [
+            event
+            for update in progress_updates
+            for event in update.get("validation_events", [])
+        ]
+        self.assertEqual(events[0]["type"], "validation_result")
+        self.assertEqual(events[0]["status"], "failed")
+        self.assertEqual(events[0]["issue"], "wrong tone")
+        self.assertEqual(events[1]["type"], "validation_reply")
+        self.assertEqual(events[1]["text"], "Oh, come on! That caption is not sarcastic enough.")
+        self.assertEqual(events[1]["reply_to_caption"], "A cat sits in the garden.")
+        self.assertEqual(events[2]["type"], "validation_result")
+        self.assertEqual(events[2]["status"], "passed")
 
     def test_dragon_comments_on_validation_failure_fallback(self):
         progress_messages = []

@@ -397,7 +397,9 @@ def test_job_runner_merges_partial_caption_updates(tmp_path: Path):
 
         def process_task(self, task, progress=None):
             progress("Formal approved", {"captions": {"formal": "A formal caption."}})
+            progress("Formal validation", {"validation_events": [{"type": "validation_result", "style": "formal"}]})
             progress("Sarcastic approved", {"captions": {"sarcastic": "A sarcastic caption."}})
+            progress("Sarcastic validation", {"validation_events": [{"type": "validation_result", "style": "sarcastic"}]})
             return {"task_id": task["task_id"], "captions": {"formal": "A formal caption."}}
 
     params = web.WebParams(
@@ -428,3 +430,7 @@ def test_job_runner_merges_partial_caption_updates(tmp_path: Path):
         "formal": "A formal caption.",
         "sarcastic": "A sarcastic caption.",
     }
+    assert job["validation_events"] == [
+        {"type": "validation_result", "style": "formal"},
+        {"type": "validation_result", "style": "sarcastic"},
+    ]

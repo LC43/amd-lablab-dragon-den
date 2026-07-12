@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -29,50 +28,64 @@ class TestDragonBoundary(unittest.TestCase):
         self.temp_dir.cleanup()
 
     @patch("openai.OpenAI")
-    def test_analyze_frames_both_phases_saves_to_cache(self, mock_openai):
+    def test_analyze_frames_per_frame_analysis_saves_merged_result_to_cache(self, mock_openai):
         # Setup mock OpenAI client
         client_instance = mock_openai.return_value
         completions_mock = client_instance.chat.completions
 
-        # Mock the two calls (first for candidate, second for review)
         mock_response_1 = MagicMock()
         mock_response_1.choices = [MagicMock()]
-        mock_response_1.choices[0].message.content = json.dumps({
-            "subjects": [{"name": "cat"}],
-            "ocr_text": ["hello"],
-        })
+        mock_response_1.choices[0].message.content = """BEGIN_FRAME_ANALYSIS
+FRAME: frame_0
+SUBJECTS: cat|1|orange
+ACTIONS: cat|sitting|none
+SETTING: living room
+INDOOR: true
+WEATHER: none
+LIGHTING: warm
+OBJECTS: sofa|1
+OCR_TEXT: hello
+EVENTS: cat sitting on sofa
+CAMERA_MOVEMENT: static
+CAMERA_ANGLE: eye-level
+END_FRAME_ANALYSIS"""
 
         mock_response_2 = MagicMock()
         mock_response_2.choices = [MagicMock()]
-        mock_response_2.choices[0].message.content = json.dumps({
-            "subjects": [{"name": "cat"}],
-            "ocr_text": ["hello", "world"],
-        })
+        mock_response_2.choices[0].message.content = """BEGIN_FRAME_ANALYSIS
+FRAME: frame_1
+SUBJECTS: dog|1|brown
+ACTIONS: dog|looking|camera
+SETTING: living room
+INDOOR: true
+WEATHER: none
+LIGHTING: warm
+OBJECTS: toy|2
+OCR_TEXT: world
+EVENTS: dog looking at camera
+CAMERA_MOVEMENT: static
+CAMERA_ANGLE: eye-level
+END_FRAME_ANALYSIS"""
 
         completions_mock.create.side_effect = [mock_response_1, mock_response_2]
 
         result = self.vision.analyze_frames(self.frames)
 
-        # Assert correct output
         self.assertEqual(result["ocr_text"], ["hello", "world"])
+        self.assertEqual({subject["name"] for subject in result["subjects"]}, {"cat", "dog"})
+        self.assertEqual(result["environment"]["setting"], "living room")
+        self.assertEqual(result["camera"], {"movement": "static", "angle": "eye-level"})
         self.assertEqual(completions_mock.create.call_count, 2)
 
-        # Assert first call parameters (detail: "low")
+        # Assert per-frame call parameters
         call_1_kwargs = completions_mock.create.call_args_list[0][1]
         self.assertEqual(call_1_kwargs["model"], self.vision.model)
         self.assertEqual(call_1_kwargs["messages"][0]["role"], "system")
-        
-        # Checking image detail
-        images_1 = [c for c in call_1_kwargs["messages"][1]["content"] if isinstance(c, dict) and c.get("type") == "image_url"]
-        self.assertTrue(all(img["image_url"]["detail"] == "low" for img in images_1))
+        self.assertIn("single-frame", call_1_kwargs["messages"][0]["content"])
 
-        # Assert second call parameters (detail: "high")
-        call_2_kwargs = completions_mock.create.call_args_list[1][1]
-        self.assertEqual(call_2_kwargs["messages"][0]["role"], "system")
-        self.assertIn("review agent", call_2_kwargs["messages"][0]["content"])
-        
-        images_2 = [c for c in call_2_kwargs["messages"][1]["content"] if isinstance(c, dict) and c.get("type") == "image_url"]
-        self.assertTrue(all(img["image_url"]["detail"] == "high" for img in images_2))
+        images_1 = [c for c in call_1_kwargs["messages"][1]["content"] if isinstance(c, dict) and c.get("type") == "image_url"]
+        self.assertEqual(len(images_1), 1)
+        self.assertTrue(all(img["image_url"]["detail"] == "high" for img in images_1))
 
         # Check cache storage format
         cache_key = self.vision._cache_key(self.frames)
@@ -82,26 +95,39 @@ class TestDragonBoundary(unittest.TestCase):
         self.assertEqual(cached_data.get("result")["ocr_text"], ["hello", "world"])
 
     @patch("openai.OpenAI")
-    def test_analyze_frames_review_phase_respects_detail(self, mock_openai):
+    def test_analyze_frames_single_frame_call_respects_detail(self, mock_openai):
         self.vision.detail = "low"
         client_instance = mock_openai.return_value
         completions_mock = client_instance.chat.completions
 
         mock_response_1 = MagicMock()
         mock_response_1.choices = [MagicMock()]
-        mock_response_1.choices[0].message.content = json.dumps({"subjects": []})
+        mock_response_1.choices[0].message.content = """BEGIN_FRAME_ANALYSIS
+FRAME: frame_0
+SUBJECTS: none
+ACTIONS: none
+SETTING: unknown
+INDOOR: unknown
+WEATHER: none
+LIGHTING: unknown
+OBJECTS: none
+OCR_TEXT: none
+EVENTS: none
+CAMERA_MOVEMENT: unknown
+CAMERA_ANGLE: unknown
+END_FRAME_ANALYSIS"""
 
         mock_response_2 = MagicMock()
         mock_response_2.choices = [MagicMock()]
-        mock_response_2.choices[0].message.content = json.dumps({"subjects": []})
+        mock_response_2.choices[0].message.content = mock_response_1.choices[0].message.content
 
         completions_mock.create.side_effect = [mock_response_1, mock_response_2]
 
         self.vision.analyze_frames(self.frames)
 
-        call_2_kwargs = completions_mock.create.call_args_list[1][1]
-        images_2 = [c for c in call_2_kwargs["messages"][1]["content"] if isinstance(c, dict) and c.get("type") == "image_url"]
-        self.assertTrue(all(img["image_url"]["detail"] == "low" for img in images_2))
+        for call in completions_mock.create.call_args_list:
+            images = [c for c in call[1]["messages"][1]["content"] if isinstance(c, dict) and c.get("type") == "image_url"]
+            self.assertTrue(all(img["image_url"]["detail"] == "low" for img in images))
 
     @patch("openai.OpenAI")
     def test_analyze_frames_uses_new_reviewed_cache(self, mock_openai):
@@ -134,38 +160,72 @@ class TestDragonBoundary(unittest.TestCase):
         }
         self.cache.set_json(cache_key, old_data)
 
-        # Mock the review call (which should be the only API call made)
         client_instance = mock_openai.return_value
         completions_mock = client_instance.chat.completions
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = json.dumps({
-            "subjects": [{"name": "bird"}],
-            "ocr_text": ["old-raw-text", "reviewed-text"],
-        })
-        completions_mock.create.return_value = mock_response
 
         result = self.vision.analyze_frames(self.frames)
 
-        # Assert results
-        self.assertEqual(result["ocr_text"], ["old-raw-text", "reviewed-text"])
-        
-        # Check that ONLY one call was made (the review phase)
-        self.assertEqual(completions_mock.create.call_count, 1)
-        call_kwargs = completions_mock.create.call_args[1]
-        self.assertIn("review agent", call_kwargs["messages"][0]["content"])
-        msg_content = call_kwargs["messages"][1]["content"]
-        if isinstance(msg_content, list):
-            text_part = next(c["text"] for c in msg_content if c.get("type") == "text")
-            self.assertIn("old-raw-text", text_part)
-        else:
-            self.assertIn("old-raw-text", msg_content)
+        self.assertEqual(result["ocr_text"], ["old-raw-text"])
+        completions_mock.create.assert_not_called()
 
         # Check cache is updated to new reviewed format
         cached_data = self.cache.get_json(cache_key)
         self.assertIsNotNone(cached_data)
         self.assertTrue(cached_data.get("reviewed"))
-        self.assertEqual(cached_data.get("result")["ocr_text"], ["old-raw-text", "reviewed-text"])
+        self.assertEqual(cached_data.get("result")["ocr_text"], ["old-raw-text"])
+
+    def test_parse_frame_analysis_ignores_preamble_and_normalizes_schema(self):
+        raw = """
+        The user wants me to inspect this frame.
+
+        BEGIN_FRAME_ANALYSIS
+        FRAME: frame_000012
+        SUBJECTS: man|1|dark shirt,glasses; woman|1|red top
+        ACTIONS: man|gesturing|none; woman|looking|display
+        SETTING: exhibition hall
+        INDOOR: true
+        WEATHER: none
+        LIGHTING: artificial
+        OBJECTS: display board|3; camera|1
+        OCR_TEXT: YUNUS EMRE ENSTİTÜSÜ; Welcome
+        EVENTS: man gesturing in exhibition hall
+        CAMERA_MOVEMENT: static
+        CAMERA_ANGLE: medium shot
+        END_FRAME_ANALYSIS
+        """
+
+        parsed = self.vision._parse_frame_analysis(raw, Path("frame_000012.jpg"))
+        normalized = self.vision._normalize_frame_analysis(parsed)
+
+        self.assertEqual(parsed["frame_number"], 12)
+        self.assertEqual(normalized["subjects"][0]["name"], "man")
+        self.assertEqual(normalized["subjects"][0]["attributes"], ["dark shirt", "glasses"])
+        self.assertEqual(normalized["actions"][0]["target"], None)
+        self.assertEqual(normalized["objects"][0], {"name": "display board", "count": 3})
+        self.assertEqual(normalized["ocr_text"], ["YUNUS EMRE ENSTİTÜSÜ", "Welcome"])
+        self.assertEqual(normalized["events"][0]["frames"], [12])
+
+    @patch("openai.OpenAI")
+    def test_unparsable_frame_returns_empty_observation_after_retry(self, mock_openai):
+        client_instance = mock_openai.return_value
+        completions_mock = client_instance.chat.completions
+
+        response_1 = MagicMock()
+        response_1.choices = [MagicMock()]
+        response_1.choices[0].message.content = "I cannot comply with the requested format."
+
+        response_2 = MagicMock()
+        response_2.choices = [MagicMock()]
+        response_2.choices[0].message.content = "Still no tagged fields."
+
+        completions_mock.create.side_effect = [response_1, response_2]
+
+        result = self.vision.analyze_frames([Path("frame_000099.jpg")])
+
+        self.assertEqual(completions_mock.create.call_count, 2)
+        self.assertEqual(result["subjects"], [])
+        self.assertEqual(result["ocr_text"], [])
+        self.assertEqual(result["environment"]["lighting"], "unknown")
 
     def test_cross_batch_ocr_check_multiple_batches(self):
         # Setup multi-batch inputs
