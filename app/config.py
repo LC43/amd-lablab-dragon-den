@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 from dataclasses import dataclass, field
@@ -61,10 +62,13 @@ class Config:
     validation_min_score: int = 4
     caption_revision_attempts: int = 1
     lora_models: dict[str, str] = field(default_factory=dict)
+    use_lora: bool = False
+    unrepeated_topic: bool = False
 
     max_workers: int = 4
     download_retries: int = 3
     download_timeout: int = 120
+    max_download_bytes: int = 100 * 1024 * 1024
 
     max_total_duration_sec: int = 600
     max_frames: int = 300
@@ -78,21 +82,24 @@ class Config:
     def from_env(cls) -> Config:
         load_dotenv_file()
         kwargs = {}
-        for f in cls.__annotations__:
-            env_val = os.environ.get(f.upper())
+        field_map = {f.name: f for f in dataclasses.fields(cls)}
+        for name, config_field in field_map.items():
+            env_val = os.environ.get(name.upper())
             if env_val is None:
                 continue
-            default_val = getattr(cls, f)
+            default_val = config_field.default
+            if default_val is dataclasses.MISSING and config_field.default_factory is not dataclasses.MISSING:
+                default_val = config_field.default_factory()
             if isinstance(default_val, bool):
-                kwargs[f] = env_val.lower() in ("1", "true", "yes")
+                kwargs[name] = env_val.lower() in ("1", "true", "yes")
             elif isinstance(default_val, int):
-                kwargs[f] = int(env_val)
+                kwargs[name] = int(env_val)
             elif isinstance(default_val, float):
-                kwargs[f] = float(env_val)
+                kwargs[name] = float(env_val)
             elif isinstance(default_val, Path):
-                kwargs[f] = Path(env_val)
+                kwargs[name] = Path(env_val)
             else:
-                kwargs[f] = env_val
+                kwargs[name] = env_val
         config = cls(**kwargs)
 
         fireworks_key = os.environ.get("FIREWORKS_API_KEY")
@@ -137,12 +144,13 @@ class Config:
     @classmethod
     def from_dict(cls, d: dict) -> Config:
         kwargs = {}
-        for f in cls.__annotations__:
-            if f in d:
-                val = d[f]
-                if isinstance(getattr(cls, f), Path):
+        field_map = {f.name: f for f in dataclasses.fields(cls)}
+        for name, config_field in field_map.items():
+            if name in d:
+                val = d[name]
+                if isinstance(config_field.default, Path):
                     val = Path(val)
-                kwargs[f] = val
+                kwargs[name] = val
         return cls(**kwargs)
 
     def to_dict(self) -> dict:
