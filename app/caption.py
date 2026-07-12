@@ -174,6 +174,112 @@ class DragonBCaptionGenerator:
         logger.info("Generated %d caption styles", len(captions))
         return captions
 
+    def _report_progress(
+        self,
+        progress: Optional[Callable[..., None]],
+        message: str,
+        updates: dict[str, Any] | None = None,
+    ) -> None:
+        if not progress:
+            return
+        if updates is None:
+            progress(message)
+            return
+        try:
+            params = list(inspect.signature(progress).parameters.values())
+            accepts_updates = len(params) >= 2 or any(
+                p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+                for p in params
+            )
+        except Exception:
+            accepts_updates = False
+        if accepts_updates:
+            progress(message, updates)
+        else:
+            progress(message)
+
+    def _validation_result_event(
+        self,
+        style: StyleDefinition,
+        caption: str,
+        judge: ValidationResult,
+        status: str,
+    ) -> dict[str, Any]:
+        return {
+            "type": "validation_result",
+            "style": style.key,
+            "dragon_name": style.character_name or style.name,
+            "caption": caption,
+            "status": status,
+            "issue": judge.issue or "",
+            "style_fit": judge.style_fit,
+            "accuracy": judge.accuracy,
+            "specificity": judge.specificity,
+            "hallucination_control": judge.hallucination_control,
+            "completeness": judge.completeness,
+            "weighted_score": judge.weighted_score,
+            "source": judge.source,
+        }
+
+    def _validation_reply_event(
+        self,
+        commenter_style: StyleDefinition,
+        text: str,
+        reply_to_caption: str,
+        issue: str,
+    ) -> dict[str, Any]:
+        return {
+            "type": "validation_reply",
+            "style": commenter_style.key,
+            "dragon_name": commenter_style.character_name or commenter_style.name,
+            "text": text,
+            "reply_to_caption": reply_to_caption,
+            "issue": issue,
+        }
+
+    def _emit_validation_result(
+        self,
+        progress: Optional[Callable[..., None]],
+        message: str,
+        style: StyleDefinition,
+        caption: str,
+        judge: ValidationResult,
+        status: str,
+    ) -> None:
+        self._report_progress(
+            progress,
+            message,
+            {
+                "validation_events": [
+                    self._validation_result_event(style, caption, judge, status)
+                ]
+            },
+        )
+
+    def _emit_failure_comment(
+        self,
+        progress: Optional[Callable[..., None]],
+        failed_caption: str,
+        issue: str,
+        commenter_style: StyleDefinition,
+        comment: str,
+    ) -> None:
+        commenter_dragon_name = commenter_style.character_name or commenter_style.name
+        self._report_progress(
+            progress,
+            f"[{commenter_dragon_name}] {comment}",
+            {
+                "validation_events": [
+                    self._validation_reply_event(
+                        commenter_style,
+                        comment,
+                        failed_caption,
+                        issue,
+                    )
+                ]
+            },
+        )
+
 
     def _resolve_styles(self, requested_styles: Optional[list[str]]) -> list[StyleDefinition]:
         if not requested_styles:
@@ -237,18 +343,32 @@ class DragonBCaptionGenerator:
             judge.specificity,
             judge.source,
         )
-        if judge.passes(self.validator.min_score):
+        passed = judge.passes(self.validator.min_score)
+        if passed:
             if progress:
-                progress(f"[{dragon_name}] Validation passed (style={judge.style_fit}, accuracy={judge.accuracy}, specificity={judge.specificity})")
+                self._emit_validation_result(
+                    progress,
+                    f"[{dragon_name}] Validation passed (style={judge.style_fit}, accuracy={judge.accuracy}, specificity={judge.specificity})",
+                    style,
+                    caption,
+                    judge,
+                    "passed",
+                )
             if remember_topics:
                 remember_topics(caption)
             return caption
 
         if progress:
-            progress(f"[{dragon_name}] Validation failed: {judge.issue or 'low score'} (style={judge.style_fit}, accuracy={judge.accuracy}, specificity={judge.specificity})")
+            self._emit_validation_result(
+                progress,
+                f"[{dragon_name}] Validation failed: {judge.issue or 'low score'} (style={judge.style_fit}, accuracy={judge.accuracy}, specificity={judge.specificity})",
+                style,
+                caption,
+                judge,
+                "failed",
+            )
             if ALL_STYLES:
                 commenter_style = random.choice(ALL_STYLES)
-                commenter_dragon_name = commenter_style.character_name or commenter_style.name
                 comment = self._generate_failure_comment(
                     failed_dragon_name=dragon_name,
                     failed_style_name=style.name,
@@ -256,7 +376,13 @@ class DragonBCaptionGenerator:
                     commenter_style=commenter_style,
                 )
                 if comment:
-                    progress(f"[{commenter_dragon_name}] {comment}")
+                    self._emit_failure_comment(
+                        progress,
+                        caption,
+                        judge.issue or "low score",
+                        commenter_style,
+                        comment,
+                    )
 
         revised = caption
         attempt = 0
@@ -295,7 +421,14 @@ class DragonBCaptionGenerator:
             judge = self._judge_caption(canonical, style, revised, covered_topics, duplicate_topics)
             if judge.passes(self.validator.min_score):
                 if progress:
-                    progress(f"[{dragon_name}] Revision validation passed (style={judge.style_fit}, accuracy={judge.accuracy}, specificity={judge.specificity})")
+                    self._emit_validation_result(
+                        progress,
+                        f"[{dragon_name}] Revision validation passed (style={judge.style_fit}, accuracy={judge.accuracy}, specificity={judge.specificity})",
+                        style,
+                        revised,
+                        judge,
+                        "passed",
+                    )
                 if remember_topics:
                     remember_topics(revised)
                 return revised
@@ -308,10 +441,16 @@ class DragonBCaptionGenerator:
                 judge.specificity,
             )
             if progress:
-                progress(f"[{dragon_name}] Revised caption still failed: {judge.issue or 'low score'} (style={judge.style_fit}, accuracy={judge.accuracy}, specificity={judge.specificity})")
+                self._emit_validation_result(
+                    progress,
+                    f"[{dragon_name}] Revised caption still failed: {judge.issue or 'low score'} (style={judge.style_fit}, accuracy={judge.accuracy}, specificity={judge.specificity})",
+                    style,
+                    revised,
+                    judge,
+                    "failed",
+                )
                 if ALL_STYLES:
                     commenter_style = random.choice(ALL_STYLES)
-                    commenter_dragon_name = commenter_style.character_name or commenter_style.name
                     comment = self._generate_failure_comment(
                         failed_dragon_name=dragon_name,
                         failed_style_name=style.name,
@@ -319,7 +458,13 @@ class DragonBCaptionGenerator:
                         commenter_style=commenter_style,
                     )
                     if comment:
-                        progress(f"[{commenter_dragon_name}] {comment}")
+                        self._emit_failure_comment(
+                            progress,
+                            revised,
+                            judge.issue or "low score",
+                            commenter_style,
+                            comment,
+                        )
 
         if progress:
             progress(f"[{dragon_name}] Exhausted revision attempts; returning last revision.")

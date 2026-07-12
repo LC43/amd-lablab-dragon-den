@@ -261,6 +261,17 @@ def create_app(
                         **updates.get("captions", {}),
                     },
                 }
+            if "validation_events" in updates:
+                incoming_events = updates.get("validation_events") or []
+                if not isinstance(incoming_events, list):
+                    incoming_events = [incoming_events]
+                updates = {
+                    **updates,
+                    "validation_events": [
+                        *job.get("validation_events", []),
+                        *incoming_events,
+                    ],
+                }
             job.update(updates)
             job["updated_at"] = utc_now()
             write_job(params.job_dir, job)
@@ -432,6 +443,7 @@ def create_app(
                     "updated_at": utc_now(),
                     "captions": {},
                     "commentary": [],
+                    "validation_events": [],
                     "steps": [{"time": utc_now(), "message": "Queued"}],
                     "video_ready": False,
                     "attempt": 0,

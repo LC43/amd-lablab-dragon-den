@@ -125,21 +125,12 @@ class Pipeline:
                     qscale=self.config.frame_quality,
                 )
 
-            def extract_audio():
-                try:
-                    step("Extracting audio track")
-                    return self.extractor.extract_audio(video_path)
-                except Exception as e:
-                    logger.warning("Audio extraction failed: %s", e)
-                    step("Audio extraction skipped or failed")
-                    return None
-
-            with ThreadPoolExecutor(max_workers=2) as pool:
+            with ThreadPoolExecutor(max_workers=1) as pool:
                 frame_future = pool.submit(extract_frames)
-                audio_future = pool.submit(extract_audio)
                 frames = frame_future.result()
-                audio_path = audio_future.result()
             step(f"Extracted {len(frames)} frame(s)")
+            transcript = ""
+            step("Audio parsing disabled")
 
             step("Detecting scene changes")
             scene_indices = detect_scenes_histogram(frames, self.config.scene_threshold)
@@ -160,28 +151,11 @@ class Pipeline:
                 for i in range(0, len(sampled_frames), frames_per_batch)
             ]
 
-            # Run vision analysis and audio transcription in parallel
+            # Audio parsing is disabled for the competition path; run visual analysis only.
             step(f"Running vision analysis in {len(frame_groups)} batch(es)")
-            with ThreadPoolExecutor(max_workers=2) as pool:
+            with ThreadPoolExecutor(max_workers=1) as pool:
                 vision_future = pool.submit(self.vision.analyze_frames_batch, frame_groups)
-                
-                def transcribe_task():
-                    if not audio_path:
-                        return ""
-                    try:
-                        step("Transcribing audio")
-                        audio_result = self.transcriber.transcribe(audio_path)
-                        step("Audio transcription complete")
-                        return audio_result.get("full_text", "")
-                    except Exception as e:
-                        logger.warning("Transcription failed: %s", e)
-                        step("Audio transcription skipped or failed")
-                        return ""
-                
-                audio_future = pool.submit(transcribe_task)
-                
                 vision_results = vision_future.result()
-                transcript = audio_future.result()
 
             step(f"Vision returned {len(vision_results)} result(s)")
             step("Merging visual and audio observations")
