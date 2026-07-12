@@ -8,7 +8,7 @@ import inspect
 from typing import Any, Callable, Optional
 
 from app.logger import logger
-from app.prompts import DRAGON_B_SYSTEM_TEMPLATE
+from app.prompts import DRAGON_B_FRAME_REACTION_TEMPLATE, DRAGON_B_SYSTEM_TEMPLATE
 from app.utils import extract_plain_caption
 from app.styles import ALL_STYLES, StyleDefinition, get_style_by_key
 from app.validator import CaptionValidator, ValidationResult
@@ -94,6 +94,171 @@ def caption_looks_incomplete(caption: str) -> bool:
     return last_word in trailing_words
 
 
+_FRAME_REACTION_META_PATTERNS = (
+    r"\bwe need to\b",
+    r"\bi need to\b",
+    r"\bthe user\b",
+    r"\bthe annotation\b",
+    r"\bthis frame annotation\b",
+    r"\bsingle[- ]frame\b",
+    r"\bcaption as\b",
+    r"\breacting to\b",
+    r"\bcharacter is\b",
+    r"\bstyle is\b",
+    r"\bprompt\b",
+    r"\breturn text\b",
+    r"\bowns this frame\b",
+    r"\bstays in focus\b",
+    r"\bdominates the frame\b",
+    r"\bis shown in\b",
+    r"\bcan be seen\b",
+    r"\bappears in\b",
+    r"\bthe subject\b",
+    r"\bthis frame features\b",
+    r"\bis visible\b",
+    r"\bin this shot\b",
+    r"\bin the frame\b",
+    r"\breact to this\b",
+    r"\bshort,? witty\b",
+    r"\bshort phrase\b",
+    r"\bin 3 to 8\b",
+    r"\bone.?liner\b",
+    r"\bvideo snapshot\b",
+)
+
+_FRAME_REACTION_TRIVIAL_RESPONSES = {
+    "a",
+    "an",
+    "and",
+    "but",
+    "or",
+    "so",
+    "the",
+    "this",
+    "that",
+    "it",
+    "yes",
+    "no",
+    "none",
+    "null",
+    "n/a",
+}
+
+
+def _list_names(items: Any) -> list[str]:
+    names = []
+    if not isinstance(items, list):
+        return names
+    for item in items:
+        if isinstance(item, dict):
+            value = item.get("name") or item.get("description")
+        else:
+            value = item
+        if isinstance(value, str) and value.strip():
+            names.append(value.strip())
+    return names
+
+
+def _clean_phrase(text: str, max_words: int = 9) -> str:
+    cleaned = re.sub(r"\s+", " ", text).strip().strip(".!?")
+    words = cleaned.split()
+    if len(words) > max_words:
+        cleaned = " ".join(words[:max_words])
+    return cleaned
+
+
+def _first_distinct(primary: str, candidates: list[str]) -> str:
+    primary_norm = _normalize_topic(primary)
+    for candidate in candidates:
+        if _normalize_topic(candidate) != primary_norm:
+            return candidate
+    return ""
+
+
+def fallback_frame_reaction(observation: dict[str, Any]) -> str:
+    subjects = _list_names(observation.get("subjects"))
+    objects = _list_names(observation.get("objects"))
+    events = _list_names(observation.get("events"))
+    actions = observation.get("actions") if isinstance(observation.get("actions"), list) else []
+    ocr_text = [
+        text.strip()
+        for text in observation.get("ocr_text", [])
+        if isinstance(text, str) and text.strip()
+    ]
+    environment = observation.get("environment") if isinstance(observation.get("environment"), dict) else {}
+    setting = environment.get("setting") if isinstance(environment, dict) else ""
+    lighting = environment.get("lighting") if isinstance(environment, dict) else ""
+    subject = subjects[0] if subjects else ""
+
+    if events:
+        return _clean_phrase(events[0])
+
+    for action in actions:
+        if not isinstance(action, dict):
+            continue
+        actor = action.get("subject") or subject
+        verb = action.get("action")
+        target = action.get("target")
+        if actor and verb and target:
+            return _clean_phrase(f"{actor} {verb} {target}")
+        if actor and verb:
+            return _clean_phrase(f"{actor} {verb}")
+
+    if subject:
+        distinct_object = _first_distinct(subject, objects)
+        if distinct_object:
+            return _clean_phrase(f"{subject} near {distinct_object}")
+        if ocr_text:
+            return _clean_phrase(f"{subject} passes {ocr_text[0]}")
+        if setting:
+            return _clean_phrase(f"{subject} in {setting}")
+        if lighting and lighting != "unknown":
+            return _clean_phrase(f"{subject} in {lighting}")
+        return _clean_phrase(f"{subject} holds the scene still")
+
+    if objects:
+        return _clean_phrase(f"{objects[0]} enters view")
+    if ocr_text:
+        return _clean_phrase(f"{ocr_text[0]} gets the spotlight")
+    if setting and lighting and lighting != "unknown":
+        return _clean_phrase(f"{lighting} {setting}")
+    if setting:
+        return _clean_phrase(str(setting))
+    return "Quiet moment, nothing to see"
+
+
+def sanitize_frame_reaction(text: str, observation: dict[str, Any]) -> str:
+    cleaned = extract_plain_caption(text).strip().strip('"\'')
+    cleaned = re.sub(r"^\s*(caption|reaction|answer)\s*:\s*", "", cleaned, flags=re.IGNORECASE).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    lower = cleaned.lower()
+    is_meta = any(re.search(pattern, lower) for pattern in _FRAME_REACTION_META_PATTERNS)
+    is_trivial = lower.strip(" .!?") in _FRAME_REACTION_TRIVIAL_RESPONSES
+    too_long = len(cleaned.split()) > 14 or len(cleaned) > 110
+    too_short = sum(1 for char in cleaned if char.isalnum()) < 3
+    if not cleaned or is_meta or is_trivial or too_short or too_long:
+        return ""
+    if re.search(r"\.$", cleaned) and not re.search(r"[!?]$", cleaned):
+        cleaned = cleaned.rstrip(".")
+    return cleaned
+
+
+def sanitize_quick_chat_reply(text: str, max_words: int = 28, max_chars: int = 180) -> str:
+    cleaned = extract_plain_caption(text).strip().strip('"\'')
+    cleaned = re.sub(r"^\s*(reply|answer|dialogue|caption)\s*:\s*", "", cleaned, flags=re.IGNORECASE).strip()
+    cleaned = re.split(r"[\r\n]+", cleaned, maxsplit=1)[0]
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().strip('"\'')
+    if not cleaned:
+        return ""
+
+    words = cleaned.split()
+    if len(words) > max_words:
+        cleaned = " ".join(words[:max_words]).rstrip(",;:")
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].rsplit(" ", 1)[0].rstrip(",;:")
+    return cleaned.strip().strip('"\'')
+
+
 class DragonBCaptionGenerator:
     def __init__(
         self,
@@ -118,6 +283,93 @@ class DragonBCaptionGenerator:
         self.unrepeated_topic = unrepeated_topic
         self._active_covered_topics: list[str] = []
         self._active_duplicate_topics: list[str] = []
+
+    def _build_profile(self, style: StyleDefinition) -> str:
+        lines = []
+        if style.description:
+            lines.append(f"Description: {style.description}")
+        if style.traits:
+            lines.append("Traits:\n" + "\n".join(f"- {t}" for t in style.traits))
+        if style.personality:
+            lines.append(f"Personality: {style.personality}")
+        if style.signature_style:
+            lines.append("Signature Style:\n" + "\n".join(f"- {s}" for s in style.signature_style))
+        if style.canned_responses:
+            lines.append(
+                "Canned responses/Catchphrases (for tone reference only):\n" +
+                "\n".join(f'- "{r}"' for r in style.canned_responses)
+            )
+        if style.key_quote:
+            lines.append(f'Key Quote: "{style.key_quote}"')
+        return "\n\n".join(lines)
+
+    def generate_frame_reaction(
+        self,
+        observation: dict[str, Any],
+        style_key: str,
+        merged_context: dict[str, Any] | None = None,
+    ) -> str:
+        style = get_style_by_key(style_key)
+        if style is None:
+            raise ValueError(f"Unknown frame reaction style: {style_key}")
+        character_name = style.character_name or style.name
+        system_prompt = DRAGON_B_FRAME_REACTION_TEMPLATE.format(
+            character_name=character_name,
+            character_profile=self._build_profile(style),
+        )
+        lines = [f"Frame annotation:\n{json.dumps(observation, ensure_ascii=False)}"]
+        if merged_context:
+            lines.append(f"Overall video context:\n{json.dumps(merged_context, ensure_ascii=False)}")
+        lines.append(f"React as {character_name} in 3 to 8 words.")
+        user_prompt = "\n\n".join(lines)
+        if self.backend in ("openai", "fireworks"):
+            text = self._call_openai_compatible(
+                system_prompt, user_prompt, temperature=1.0, max_tokens=500,
+                model=self._model_for_style(style),
+            )
+        elif self.backend == "ollama":
+            text = self._call_ollama(system_prompt, user_prompt, temperature=1.0)
+        else:
+            raise ValueError(f"Unknown backend: {self.backend}")
+        return sanitize_frame_reaction(text, observation)
+
+    def generate_quick_chat_reply(
+        self,
+        source_style: StyleDefinition,
+        source_text: str,
+        reply_style: StyleDefinition,
+    ) -> str:
+        source_name = source_style.character_name or source_style.name
+        reply_name = reply_style.character_name or reply_style.name
+        system_prompt = (
+            f"You are the dragon {reply_name}.\n"
+            f"{self._build_profile(reply_style)}\n\n"
+            "You are casually idle-chatting with another selected dragon while a video job runs.\n"
+            "Reply in character to the latest line. Output one short raw dialogue line only.\n"
+            "Do not write JSON, markdown, labels, greetings, stage directions, speaker names, or metadata."
+        )
+        user_prompt = (
+            f"The original dragon is {source_name} ({source_style.name}).\n"
+            f"Latest quick-chat line:\n{source_text.strip()}\n\n"
+            f"Reply as {reply_name} in one short line."
+        )
+        if self.backend in ("openai", "fireworks"):
+            text = self._call_openai_compatible(
+                system_prompt,
+                user_prompt,
+                temperature=1.0,
+                max_tokens=120,
+                model=self._model_for_style(reply_style),
+            )
+        elif self.backend == "ollama":
+            text = self._call_ollama(system_prompt, user_prompt, temperature=1.0)
+        else:
+            raise ValueError(f"Unknown backend: {self.backend}")
+
+        reply = sanitize_quick_chat_reply(text)
+        if not reply:
+            raise EmptyCaptionError("Model returned empty quick-chat reply")
+        return reply
 
     def generate_all(
         self,
