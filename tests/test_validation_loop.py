@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import unittest
 
-from app.caption import DragonBCaptionGenerator, EmptyCaptionError
+from app.caption import (
+    DragonBCaptionGenerator,
+    EmptyCaptionError,
+    caption_mentions_topics,
+    extract_object_ocr_topics,
+)
 from app.styles import get_style_by_key, ALL_STYLES
 from app.validator import ValidationResult
 
@@ -126,6 +131,31 @@ class CommentingFakeCaptionGenerator(FakeCaptionGenerator):
         raise Exception("Simulated LLM error")
 
 
+class TopicDuplicateCaptionGenerator(DragonBCaptionGenerator):
+    def __init__(self, validator=None):
+        super().__init__(
+            backend="fireworks",
+            api_key="test",
+            validator=validator,
+            revision_attempts=1,
+            unrepeated_topic=True,
+        )
+        self.revision_calls = 0
+        self.last_issue = ""
+
+    def _generate(self, canonical, style):
+        if style.key == "sarcastic":
+            return "The car waits by the road, because clearly traffic needed a hobby."
+        if style.key == "humorous_tech":
+            return "The car has entered a compile loop with excellent dramatic timing."
+        return "A caption observes the scene."
+
+    def _revise(self, canonical, style, caption, issue):
+        self.revision_calls += 1
+        self.last_issue = issue
+        return "The bus gets patched into the scene with suspiciously good uptime."
+
+
 class ValidationLoopTests(unittest.TestCase):
     def test_accepts_caption_when_validation_passes(self):
         validator = FakeValidator([ValidationResult(4, 4, 4)])
@@ -182,6 +212,40 @@ class ValidationLoopTests(unittest.TestCase):
         captions = generator.generate_all({}, requested_styles=["formal", "sarcastic"])
 
         self.assertEqual(set(captions), {"formal", "sarcastic"})
+
+    def test_extracts_object_and_ocr_topics(self):
+        canonical = {
+            "objects": [{"name": "car"}, {"name": "traffic light"}, {"name": "car"}],
+            "ocr_text": ["KOREA ELECTRIC", "KOREA ELECTRIC"],
+        }
+
+        topics = extract_object_ocr_topics(canonical)
+
+        self.assertEqual(topics, ["car", "traffic light", "KOREA ELECTRIC"])
+        self.assertEqual(caption_mentions_topics("A car passes the traffic light.", topics), ["car", "traffic light"])
+
+    def test_non_formal_duplicate_topic_triggers_revision(self):
+        validator = FakeValidator([
+            ValidationResult(4, 4, 4),
+            ValidationResult(4, 4, 4),
+        ])
+        generator = TopicDuplicateCaptionGenerator(validator=validator)
+        canonical = {
+            "objects": [{"name": "car"}, {"name": "bus"}],
+            "ocr_text": ["ROAD"],
+        }
+
+        captions = generator.generate_all(
+            canonical,
+            requested_styles=["sarcastic", "humorous_tech"],
+        )
+
+        self.assertEqual(generator.revision_calls, 1)
+        self.assertIn("duplicate covered object/OCR topic(s): car", generator.last_issue)
+        self.assertEqual(
+            captions["humorous_tech"],
+            "The bus gets patched into the scene with suspiciously good uptime.",
+        )
 
     def test_retries_empty_caption_response(self):
         generator = EmptyThenRetryCaptionGenerator()
