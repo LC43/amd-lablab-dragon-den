@@ -2,6 +2,27 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+.venv/
+.venv*/
+
+# Runtime and generated data
+cache/
+work/
+web_jobs/
+input/
+output/
+target-videos/
+out/
+
+# Local tooling and deploy artifacts
+firectl
+deploy/*.tar.gz
+*.log
+node_modules/
+.DS_Store
+Thumbs.db
 
 # LoRA fine-tuning generated data
 lora-ft/data/
+lora-ft-modal/
+rocm-env/

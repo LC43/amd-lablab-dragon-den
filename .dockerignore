@@ -5,10 +5,9 @@ __pycache__/
 *.pyc
 *.pyo
 .pytest_cache/
+pytest.ini
 tests/
 docs/
-lora-ft/
-lora-ft-modal/
 README.md
 AGENTS.md
 ROADMAP.md
@@ -16,4 +15,39 @@ CURRENT.md
 CONTEXT.md
 BUILD.md
 PROJECT.md
+
+# Dev / build tooling
+scripts/
+deploy/
+dataset-gen/
+rocm-env/
+firectl
+*.tar.gz
+*.log
+
+# Data / runtime dirs (mounted at runtime)
+input/
+output/
+cache/
+work/
+target-videos/
+out/
+
+# Python virtual envs
+.venv/
+.venv*/
+lora-ft/
+lora-ft-modal/
 web_jobs/
+*.pkl
+*.mp4
+*.webm
+*.mov
+*.avi
+*.mkv
+*.wav
+
+# Misc
+node_modules/
+.DS_Store
+Thumbs.db
