@@ -47,10 +47,9 @@ class Config:
     vision_api_key: Optional[str] = None
     vision_base_url: Optional[str] = None
     vision_model: str = "accounts/fireworks/models/kimi-k2p6"
-    # Separate text-only model for the review/correction pass.  Must be a
-    # fast instruction-tuned model that reliably honours json_object mode
-    # (i.e. NOT a reasoning/chain-of-thought model like kimi-k2p6).
-    vision_review_model: str = "accounts/fireworks/models/deepseek-v4-pro"
+    # Review/correction pass uses the same vision model so it can verify frames.
+    # Override with FIREWORKS_REVIEW_MODEL if desired.
+    vision_review_model: Optional[str] = None
     vision_detail: str = "low"
 
     validation_enabled: bool = True

@@ -162,7 +162,6 @@ class DragonAVision:
 
         client = OpenAI(api_key=self.api_key, base_url=self.base_url)
 
-        # Include high-detail images in the review pass to verify/ground the candidate JSON.
         logger.info("Review pass using model=%s for %d frames with detail=%s", self.review_model, len(frames), self.detail)
         user_text = DRAGON_A_REVIEW_USER.format(
             count=len(frames),
@@ -187,6 +186,8 @@ class DragonAVision:
             "temperature": 0,
             "max_tokens": 16000,
         }
+        if self.backend in ("openai", "fireworks"):
+            request_kwargs["response_format"] = {"type": "json_object"}
 
         response = client.chat.completions.create(**request_kwargs)
         text = (response.choices[0].message.content or "").strip()
