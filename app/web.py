@@ -216,6 +216,12 @@ def create_app(
                 canonical=result.get("canonical", {}),
                 frames=result.get("frames", []),
             )
+        except TimeoutError as exc:
+            logger.error("Web job %s timed out: %s", job_id, exc)
+            try:
+                add_job_step(job_id, f"Timed out: {exc}")
+            finally:
+                update_job(job_id, status="failed", progress="Timed out", error=str(exc))
         except Exception as exc:
             logger.exception("Web job %s failed", job_id)
             try:
