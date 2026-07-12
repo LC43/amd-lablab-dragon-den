@@ -16,6 +16,9 @@ COPY requirements.txt .
 RUN python -m pip install --no-cache-dir --upgrade pip \
     && python -m pip install --no-cache-dir -r requirements.txt
 
+COPY docker-entrypoint.sh /docker-entrypoint.sh
+RUN chmod +x /docker-entrypoint.sh
+
 COPY app/ /app/app/
 COPY assets/ /app/assets/
 COPY htdocs/ /app/htdocs/
@@ -27,4 +30,7 @@ ENV OUTPUT_PATH=/output/results.json
 ENV CACHE_DIR=/cache
 ENV WORK_DIR=/work
 
-ENTRYPOINT ["python", "-m", "app.main"]
+EXPOSE 5173
+
+ENTRYPOINT ["/docker-entrypoint.sh"]
+CMD ["--help"]
