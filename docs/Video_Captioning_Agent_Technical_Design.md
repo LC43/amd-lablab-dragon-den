@@ -8,7 +8,7 @@ Build a Dockerized agent that reads /input/tasks.json, downloads videos, generat
 
 ## **Architecture**
 
-tasks.json -\> Downloader -\> FFmpeg -\> Scene Detection -\> Representative Frames -\> Vision -\> Whisper -\> Observation Merge -\> Canonical JSON -\> Caption Generator -\> results.json
+tasks.json -\> Downloader -\> FFmpeg -\> Scene Detection -\> Representative Frames -\> Single-Frame Vision Facts -\> Deterministic Normalize/Merge -\> Whisper -\> Observation Merge -\> Canonical JSON -\> Caption Generator -\> results.json
 
 ## **Video Processing**
 
@@ -20,7 +20,7 @@ Use PySceneDetect or OpenCV histogram differences. Analyze only representative f
 
 ## **Vision**
 
-Dragon A extracts factual JSON: subjects, actions, objects, environment, weather, OCR text, events. Temperature 0.
+Dragon A analyzes one representative frame per VLM call and emits constrained tagged facts: subjects, actions, objects, environment, weather, OCR text, events and camera details. The VLM does not aggregate across frames and does not produce the final JSON.
 
 ## **Audio**
 
@@ -28,7 +28,7 @@ Use faster-whisper for transcripts and merge speech into observations.
 
 ## **Canonical Summary**
 
-Produce a structured factual JSON that becomes the single source of truth.
+Deterministic Python parsing and normalization maps per-frame tagged facts into the canonical observation schema. Frame observations are merged with audio transcript data to produce the structured factual JSON that becomes the single source of truth.
 
 ## **Caption Generation**
 
@@ -48,7 +48,7 @@ Cache downloads, extracted frames and inference results using URL hashes.
 
 ## **Error Handling**
 
-Retry downloads, tolerate missing audio, validate JSON, always emit all requested styles.
+Retry downloads, tolerate missing audio, retry one malformed frame analysis once, fall back to an empty observation for that frame, validate final JSON, always emit all requested styles.
 
 ## **Docker Layout**
 
@@ -331,4 +331,3 @@ Hundreds of edge cases:
 - Temporal VLMs 
 
 - Reinforcement from judge feedback
-

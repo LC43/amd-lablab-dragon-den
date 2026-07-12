@@ -41,7 +41,7 @@ cat output/results.json
 **Model architecture (two models):**
 | Role | Default | Purpose |
 |---|---|---|
-| Vision | `kimi-k2p6` | Frame analysis + review (vision-capable) |
+| Vision | `kimi-k2p6` | Per-frame visual fact extraction (vision-capable) |
 | Text | `deepseek-v4-pro` | Caption generation (text-only, faster) |
 
 Override any model with these env vars:
@@ -50,9 +50,9 @@ Override any model with these env vars:
 | Variable | Default | Description |
 |---|---|---|
 | `FIREWORKS_MODEL` | `accounts/fireworks/models/kimi-k2p6` | Default (used for both if no override) |
-| `FIREWORKS_VISION_MODEL` | *(same as FIREWORKS_MODEL)* | Vision analysis + review |
+| `FIREWORKS_VISION_MODEL` | *(same as FIREWORKS_MODEL)* | Single-frame vision fact extraction |
 | `FIREWORKS_TEXT_MODEL` | `accounts/fireworks/models/deepseek-v4-pro` | Caption generation |
-| `FIREWORKS_REVIEW_MODEL` | *(same as vision model)* | Vision review pass |
+| `FIREWORKS_REVIEW_MODEL` | *(same as vision model)* | Backward-compatible config; not used by the deterministic vision path |
 | `FIREWORKS_VALIDATION_MODEL` | `accounts/fireworks/models/deepseek-v4-pro` | Caption quality validation |
 | `INPUT_PATH` | `/input/tasks.json` | Task file path |
 | `OUTPUT_PATH` | `/output/results.json` | Output file path |
@@ -62,7 +62,7 @@ Override any model with these env vars:
 | `ENABLE_CACHING` | `true` | Enable disk caching |
 | `MAX_TOTAL_DURATION_SEC` | `600` | Hard timeout per task (10 min) |
 | `MAX_VISION_FRAMES` | `24` | Max frames sent to vision model |
-| `VISION_BATCH_SIZE` | `16` | Frames per vision API call |
+| `VISION_BATCH_SIZE` | `16` | Frames per deterministic merge group; each selected frame is analyzed independently |
 | `LORA_MODELS` | `{}` | JSON dict mapping style keys to LoRA model IDs (e.g. `{"formal":"ft-model-id"}`) |
 | `USE_LORA` | `false` | Enable per-style LoRA model routing (experimental); default uses base text model |
 | `UNREPEATED_TOPIC` | `false` | When enabled, non-formal dragons avoid repeating object/OCR topics already covered by another dragon |
@@ -140,9 +140,13 @@ Then enter `ghcr.io/your-username/dragon-commentary:latest` in the submission fi
 ```
 tasks.json → Downloader → FFmpeg → Scene Detection
                                         ↓
-                                  Representative Frames → Dragon A (Vision) ─┐
-                                        ↓                                    │
-                                     Audio Track → Whisper (Transcript) ────┤
+                                  Representative Frames
+                                        ↓
+                         Dragon A (single-frame VLM facts)
+                                        ↓
+                         Deterministic Normalize + Merge ─┐
+                                                          │
+                         Audio Track → Whisper Transcript ┤
                                                                              ↓
                                                                       Merger → Canonical JSON
                                                                              ↓
@@ -153,7 +157,7 @@ tasks.json → Downloader → FFmpeg → Scene Detection
                                                                      results.json
 ```
 
-- **Dragon A (Vision)**: Two-model vision pipeline — **kimi-k2p6** for both initial analysis (low-detail) and review pass (high-detail). Extracts structured JSON (subjects, actions, objects, OCR, camera). Dual-pass + cross-batch OCR filter reduces hallucinations.
+- **Dragon A (Vision)**: **kimi-k2p6** analyzes one representative frame at a time and returns constrained tagged visual facts only. Python then deterministically parses, normalizes, and merges those frame facts into the existing structured JSON schema (subjects, actions, objects, OCR, camera). This avoids asking the VLM to generate the final JSON and prevents multi-frame reasoning bleed.
 - **Whisper**: Audio transcription via `faster-whisper`
 - **Merger**: Combines visual observations and audio transcript into a unified canonical JSON
 - **Dragon B (Text)**: **deepseek-v4-pro** (or per-style LoRA adapters) generates styled captions (Trí Long, Lão Quân, Gemma Trí Tech, Du Rong) from the canonical JSON. Each style can route to a dedicated fine-tuned LoRA model via the `LORA_MODELS` env var, with automatic fallback to the base text model.

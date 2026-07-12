@@ -10,21 +10,22 @@ The application processes video files into styled, timed commentary using a mult
 1. **Downloader**: Retrieves or verifies the video resource locally.
 2. **Extractor**: Splits the video into audio tracks and raw image frames.
 3. **Scenes & Sampler**: Identifies scene transitions and selects a representative set of frames for vision processing.
-4. **Dragon A (Vision/Observation Analyst)**: Examines frames to extract canonical JSON observations (subjects, actions, objects, events, camera movement, and OCR text).
+4. **Dragon A (Vision/Observation Analyst)**: Examines each representative frame independently and emits constrained visual facts.
 5. **Audio Transcriber (Whisper)**: Extracts speech text from the audio track.
-6. **Merger**: Combines Dragon A observations and Whisper audio transcripts into a single unified JSON model.
+6. **Deterministic Vision Normalizer + Merger**: Parses frame facts, maps them into the canonical observation schema, and combines them with Whisper transcripts.
 7. **Dragon B (Caption Generator)**: Transforms the canonical JSON summary into various target styles (e.g. `formal`, `sarcastic`, `humorous_tech`, `humorous_non_tech`), verifying quality via a critic/validation loop. Dragon personas are loaded from `assets/dragons/<style>/*.md`.
 
 ---
 
 ## 2. Dragon A Boundary Verification Checks
 
-To enhance reliability and prevent hallucinations (specifically relating to text and visual elements), the Dragon A boundary employs two distinct verification checks:
+To enhance reliability and prevent hallucinations (specifically relating to text and visual elements), the Dragon A boundary now separates perception from schema construction:
 
-### Check 1: Evidence-Grounded Vision Review
-Before observations are finalized, a second evidence-grounded review is performed.
-* **Low-Detail Candidate Pass**: The initial analysis uses low-detail image representations to scan frames and produce a `candidate_json`.
-* **High-Detail Review Pass**: A second LLM call uses high-detail images (`"detail": "high"` on OpenAI-compatible backends) to review the frames alongside the `candidate_json`. It verifies all fields, pays special attention to the OCR text to ensure it is actually visible, corrects errors, and returns a finalized, cleaned observation set.
+### Check 1: Single-Frame Analysis Boundary
+The VLM is no longer asked to produce the final JSON for a whole batch.
+* **One frame per call**: Each selected frame is analyzed independently, with no prior frames or candidate JSON in context.
+* **Tagged fact protocol**: Dragon A returns constrained tagged fields (`SUBJECTS`, `ACTIONS`, `OBJECTS`, `OCR_TEXT`, `CAMERA_*`, etc.) instead of a full JSON object.
+* **Deterministic normalization**: Python parses those tagged fields, applies defaults, builds frame-level observations, and merges them into the existing canonical schema. If one frame cannot be parsed, it is retried once and then replaced with an empty observation so the whole job can continue.
 
 ### Check 2: Deterministic Cross-Batch OCR Check
 When a video is long enough to be processed in multiple batches, OCR hallucination from a single batch can corrupt the canonical facts.
@@ -38,18 +39,14 @@ When a video is long enough to be processed in multiple batches, OCR hallucinati
 
 To avoid redundant API calls and manage previously cached raw vision results, we utilize a versioned caching scheme:
 
-* **New Reviewed Format**: Reviewed results are stored under the key:
+* **Current Cache Format**: Deterministically merged vision results are stored under the key:
   ```json
   {
     "reviewed": true,
     "result": { ...finalized observations... }
   }
   ```
-* **Raw Cache Migration**: If a cache hit is found but does not have the `"reviewed": true` wrapper, it is identified as an **old raw cache**. Instead of using it directly and bypassing the review phase:
-  1. The raw cache content is loaded as the `candidate_json`.
-  2. The initial LLM phase is skipped (saving latency and tokens).
-  3. The high-detail review phase is executed on the candidate.
-  4. The reviewed result is written back to the cache in the new reviewed format.
+* **Raw Cache Migration**: If a cache hit is found but does not have the `"reviewed": true` wrapper, it is identified as an **old raw cache**. Existing canonical-shaped cached results are wrapped in the current cache format and reused without another VLM call.
 
 ---
 
@@ -57,7 +54,7 @@ To avoid redundant API calls and manage previously cached raw vision results, we
 
 To support inspection and verification, the Local Web UI includes a clean, tabbed stage layout:
 * **Commentary Player Tab**: Displays the interactive video player with selected dragons stacked in the bottom-left corner and live, timed commentary in a livestream chat overlay.
-* **Frames Tab**: Automatically enabled on completion. Displays a visual grid of the high-detail representative frames selected for VLM analysis. Clicking a frame opens a fullscreen overlay lightbox.
+* **Frames Tab**: Automatically enabled on completion. Displays a visual grid of the representative frames selected for single-frame VLM analysis. Clicking a frame opens a fullscreen overlay lightbox.
 * **Analysis Facts Tab**: Automatically enabled on completion. Displays a pretty-printed view of the unified `canonical` JSON facts generated from the video frames and audio transcript.
 
 The FastAPI server mounts and exposes the `work/` folder as a static files mount (`/work`) to dynamically serve extracted frame files to the browser.
@@ -92,11 +89,11 @@ To optimize OCR text extraction and frontend visual clarity, the resolution of e
 * **[pipeline.py](file:///work/projects/8.SideProjects/ai-amd/app/pipeline.py)**:
   * Modified `process_task` output to return `canonical` observations and web-accessible `frames` paths.
   * Passed the configured `frame_scale` parameter to `extract_frames`.
-* **[prompts.py](file:///work/projects/8.SideProjects/ai-amd/app/prompts.py)**: Added review instructions and user prompts (`DRAGON_A_REVIEW_SYSTEM`, `DRAGON_A_REVIEW_USER`).
+* **[prompts.py](file:///work/projects/8.SideProjects/ai-amd/app/prompts.py)**: Added single-frame tagged fact extraction prompts (`DRAGON_A_FRAME_SYSTEM`, `DRAGON_A_FRAME_USER`).
 * **[vision.py](file:///work/projects/8.SideProjects/ai-amd/app/vision.py)**:
-  * Modified `analyze_frames` to support old raw caches, skip the first call if cached, run the review phase, and write reviewed cache files.
-  * Added `_review_openai_compatible` and `_review_ollama` review helpers.
-  * Added `_apply_cross_batch_ocr_check` and integrated it at the end of `analyze_frames_batch`.
+  * Modified `analyze_frames` to call the VLM once per frame, parse tagged facts, normalize to the existing schema, and deterministically merge frame observations.
+  * Added parse-failure retry and empty-observation fallback for individual frames.
+  * Preserved legacy cache wrapping and `_apply_cross_batch_ocr_check` integration at the end of `analyze_frames_batch`.
 * **[web.py](file:///work/projects/8.SideProjects/ai-amd/app/web.py)**:
   * Mounted the static `/work` directory to expose frame images.
   * Added `/api/dragons` to expose dragon profile metadata from `assets/dragons`.
@@ -109,4 +106,4 @@ To optimize OCR text extraction and frontend visual clarity, the resolution of e
   * Implemented tab routing logic, dragon metadata loading, frame grid rendering, JSON pretty printing, livestream chat, and zoom lightbox interactions.
 * **[styles.css](file:///work/projects/8.SideProjects/ai-amd/htdocs/styles.css)**:
   * Added styling for tab buttons, dragon selector cards, stacked dragons, livestream chat, frame cards, code block scrolling, and lightbox modal layout.
-* **[test_dragon_boundary.py](file:///work/projects/8.SideProjects/ai-amd/tests/test_dragon_boundary.py)**: Added 7 unit tests covering dual-pass analysis, raw cache migrations, deterministic cross-batch OCR checks, JSON repair fallback, and dynamic/native frame scaling.
+* **[test_dragon_boundary.py](file:///work/projects/8.SideProjects/ai-amd/tests/test_dragon_boundary.py)**: Covers per-frame analysis, tagged parsing, deterministic normalization, cache migration, parse-failure fallback, cross-batch OCR checks, JSON repair fallback, and dynamic/native frame scaling.
