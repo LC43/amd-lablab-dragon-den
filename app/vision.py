@@ -9,7 +9,12 @@ from typing import Any, Optional
 from app.cache import DiskCache
 from app.graph import ObservationGraph
 from app.logger import logger
-from app.prompts import DRAGON_A_FRAME_SYSTEM, DRAGON_A_FRAME_USER
+from app.prompts import (
+    DRAGON_A_BATCH_SYSTEM,
+    DRAGON_A_BATCH_USER,
+    DRAGON_A_FRAME_SYSTEM,
+    DRAGON_A_FRAME_USER,
+)
 
 
 class DragonAVision:
@@ -38,6 +43,9 @@ class DragonAVision:
             return base64.b64encode(f.read()).decode("utf-8")
 
     def analyze_frames(self, frames: list[Path]) -> dict[str, Any]:
+        return self.analyze_frames_detailed(frames)["canonical"]
+
+    def analyze_frames_detailed(self, frames: list[Path]) -> dict[str, Any]:
         cache_key = self._cache_key(frames)
 
         if self.cache:
@@ -45,20 +53,38 @@ class DragonAVision:
             if cached is not None:
                 if isinstance(cached, dict) and cached.get("reviewed") is True:
                     logger.info("Using cached deterministic vision result for %d frames", len(frames))
-                    return cached["result"]
+                    if "frame_observations" in cached:
+                        return {
+                            "canonical": cached["result"],
+                            "frame_observations": cached["frame_observations"],
+                        }
+                    return {"canonical": cached["result"], "frame_observations": []}
                 else:
                     logger.info("Found cached legacy vision result for %d frames", len(frames))
                     if isinstance(cached, dict) and "subjects" in cached:
                         self.cache.set_json(cache_key, {"reviewed": True, "result": cached})
-                        return cached
+                        return {"canonical": cached, "frame_observations": []}
 
-        frame_results = [self._analyze_single_frame(frame) for frame in frames]
+        frame_results = self._analyze_frame_batch(frames)
         reviewed_result = self._merge_frame_results(frame_results)
 
         if self.cache:
-            self.cache.set_json(cache_key, {"reviewed": True, "result": reviewed_result})
+            self.cache.set_json(cache_key, {
+                "reviewed": True,
+                "result": reviewed_result,
+                "frame_observations": [
+                    {"frame": str(frame), "frame_id": frame.stem, "observation": observation}
+                    for frame, observation in zip(frames, frame_results)
+                ],
+            })
 
-        return reviewed_result
+        return {
+            "canonical": reviewed_result,
+            "frame_observations": [
+                {"frame": str(frame), "frame_id": frame.stem, "observation": observation}
+                for frame, observation in zip(frames, frame_results)
+            ],
+        }
 
     def _cache_key(self, frames: list[Path]) -> str:
         import hashlib
@@ -68,8 +94,27 @@ class DragonAVision:
         return f"vision_{hashlib.md5(names.encode()).hexdigest()[:12]}"
 
     def _call_openai_compatible(self, frames: list[Path]) -> dict[str, Any]:
-        frame_results = [self._analyze_single_frame(frame) for frame in frames]
+        frame_results = self._analyze_frame_batch(frames)
         return self._merge_frame_results(frame_results)
+
+    def _analyze_frame_batch(self, frames: list[Path]) -> list[dict[str, Any]]:
+        if not frames:
+            return []
+        for attempt in range(2):
+            try:
+                if self.backend in ("openai", "fireworks"):
+                    text = self._call_openai_compatible_batch(frames)
+                elif self.backend == "ollama":
+                    text = self._call_ollama_batch(frames)
+                else:
+                    raise ValueError(f"Unknown vision backend: {self.backend}")
+                return self._parse_frame_batch(text, frames)
+            except Exception as exc:
+                if attempt == 0:
+                    logger.warning("Frame batch analysis failed; retrying once (%s)", exc)
+                    continue
+                logger.warning("Frame batch analysis failed; using empty observations (%s)", exc)
+        return [self._empty_vision_result(frame) for frame in frames]
 
     def _analyze_single_frame(self, frame: Path) -> dict[str, Any]:
         for attempt in range(2):
@@ -121,9 +166,105 @@ class DragonAVision:
             raise RuntimeError("Vision model returned empty content")
         return text
 
+    def _call_openai_compatible_batch(self, frames: list[Path]) -> str:
+        from openai import OpenAI
+
+        client = OpenAI(api_key=self.api_key, base_url=self.base_url)
+        frame_ids = [frame.stem for frame in frames]
+        content: list[dict[str, Any]] = [{
+            "type": "text",
+            "text": DRAGON_A_BATCH_USER.format(
+                count=len(frames),
+                frame_ids=", ".join(frame_ids),
+            ),
+        }]
+        for frame in frames:
+            content.extend([
+                {"type": "text", "text": f"Frame id: {frame.stem}"},
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:image/jpeg;base64,{self._encode_image(frame)}",
+                        "detail": self.detail,
+                    },
+                },
+            ])
+
+        response = client.chat.completions.create(
+            model=self.model,
+            messages=[
+                {"role": "system", "content": DRAGON_A_BATCH_SYSTEM},
+                {"role": "user", "content": content},
+            ],
+            temperature=0,
+            max_tokens=max(1200, 900 * len(frames)),
+        )
+        text = (response.choices[0].message.content or "").strip()
+        if not text:
+            raise RuntimeError("Vision model returned empty content")
+        return text
+
     def _call_ollama(self, frames: list[Path]) -> dict[str, Any]:
-        frame_results = [self._analyze_single_frame(frame) for frame in frames]
+        frame_results = self._analyze_frame_batch(frames)
         return self._merge_frame_results(frame_results)
+
+    def _call_ollama_batch(self, frames: list[Path]) -> str:
+        import httpx
+
+        base = self.base_url or os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+        content = DRAGON_A_BATCH_USER.format(
+            count=len(frames),
+            frame_ids=", ".join(frame.stem for frame in frames),
+        )
+        content += "\n\n" + "\n".join(f"Image {index + 1}: {frame.stem}" for index, frame in enumerate(frames))
+        payload = {
+            "model": self.model,
+            "messages": [{
+                "role": "system",
+                "content": DRAGON_A_BATCH_SYSTEM,
+            }, {
+                "role": "user",
+                "content": content,
+                "images": [self._encode_image(frame) for frame in frames],
+            }],
+            "stream": False,
+            "options": {"temperature": 0},
+        }
+        resp = httpx.post(f"{base.rstrip('/')}/api/chat", json=payload, timeout=120)
+        resp.raise_for_status()
+        return (resp.json()["message"]["content"] or "").strip()
+
+    def _parse_frame_batch(self, text: str, frames: list[Path]) -> list[dict[str, Any]]:
+        blocks = re.findall(
+            r"BEGIN_FRAME_ANALYSIS.*?END_FRAME_ANALYSIS",
+            text,
+            flags=re.DOTALL,
+        )
+        if not blocks:
+            raise ValueError("No tagged frame analysis blocks found")
+
+        parsed_by_id: dict[str, dict[str, Any]] = {}
+        for block in blocks:
+            frame_match = re.search(r"^FRAME:\s*(.+?)\s*$", block, flags=re.MULTILINE | re.IGNORECASE)
+            if not frame_match:
+                continue
+            frame_id = frame_match.group(1).strip()
+            matching_frame = next((frame for frame in frames if frame.stem == frame_id), None)
+            if matching_frame is None:
+                continue
+            try:
+                parsed_by_id[frame_id] = self._normalize_frame_analysis(
+                    self._parse_frame_analysis(block, matching_frame)
+                )
+            except Exception as exc:
+                logger.warning("Ignoring malformed analysis for %s: %s", frame_id, exc)
+
+        if not parsed_by_id:
+            raise ValueError("No frame analysis blocks matched the requested frames")
+        return [
+            parsed_by_id.get(frame.stem, self._empty_vision_result(frame))
+            for frame in frames
+        ]
 
     def _call_ollama_frame(self, frame: Path) -> str:
         import httpx
@@ -389,3 +530,21 @@ class DragonAVision:
             
         results = self._apply_cross_batch_ocr_check(results)
         return results
+
+    def analyze_frames_batch_detailed(
+        self,
+        frame_groups: list[list[Path]],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        from concurrent.futures import ThreadPoolExecutor
+
+        if not frame_groups:
+            return [], []
+        with ThreadPoolExecutor(max_workers=len(frame_groups)) as executor:
+            detailed = list(executor.map(self.analyze_frames_detailed, frame_groups))
+        canonical = self._apply_cross_batch_ocr_check([item["canonical"] for item in detailed])
+        observations = [
+            observation
+            for item in detailed
+            for observation in item["frame_observations"]
+        ]
+        return canonical, observations

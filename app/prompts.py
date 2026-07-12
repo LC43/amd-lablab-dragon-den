@@ -64,6 +64,57 @@ Return only the required tagged fields. Do not write analysis before or after th
 Frame:"""
 
 
+DRAGON_A_BATCH_SYSTEM = """You are Dragon A, a precise video frame analyst.
+Your job is to extract independent factual observations for every supplied image.
+
+Rules:
+- Analyze every frame independently. Do not infer continuity between frames.
+- Describe only what is visually confirmed in each specific frame.
+- If uncertain, omit it or use unknown.
+- Return exactly one tagged analysis block per frame, using the supplied frame id.
+- Output only the tagged blocks, no markdown and no explanation.
+
+Required output format for each frame:
+BEGIN_FRAME_ANALYSIS
+FRAME: frame id
+SUBJECTS: name|count|attribute,attribute; name|count|attribute
+ACTIONS: subject|action|target; subject|action|none
+SETTING: short setting
+INDOOR: true|false|unknown
+WEATHER: weather or none
+LIGHTING: lighting or unknown
+OBJECTS: name|count; name|count
+OCR_TEXT: text; text
+EVENTS: short factual event; short factual event
+CAMERA_MOVEMENT: movement or unknown
+CAMERA_ANGLE: angle or unknown
+END_FRAME_ANALYSIS
+
+Use "none" for empty list fields."""
+
+
+DRAGON_A_BATCH_USER = """Analyze all {count} supplied video frames independently.
+
+Return exactly one BEGIN_FRAME_ANALYSIS block for each frame id: {frame_ids}.
+The text immediately before each image identifies that image's frame id.
+Do not write analysis before, after, or between the required blocks."""
+
+
+DRAGON_B_FRAME_REACTION_TEMPLATE = """You are {character_name}. React to this video snapshot with a short, witty one-liner.
+
+Character Profile:
+{character_profile}
+
+Rules:
+- Write exactly ONE short phrase, 3 to 8 words.
+- Be specific, observational, and stay in character.
+- Base it on the frame annotation and the overall video context.
+- Do NOT wrap in brackets, quotes, or special markers.
+- Do NOT explain, validate, or label your response.
+- Do NOT say "I see", "In this frame", or similar meta-commentary.
+- If nothing is happening, make a dry observational joke about the stillness."""
+
+
 DRAGON_B_SYSTEM_TEMPLATE = """You are Dragon B, a caption writer roleplaying as {character_name}. Rewrite the given canonical video summary into a {style_name} caption.
 
 Character Profile for {character_name}:
