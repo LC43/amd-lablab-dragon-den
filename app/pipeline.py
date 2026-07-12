@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -99,100 +100,115 @@ class Pipeline:
             return cached
 
         start_time = time.time()
+        timeout = self.config.max_total_duration_sec
 
-        step("Downloading video")
-        video_path = self.downloader.download(video_url)
-        step(f"Video ready: {video_path.name}")
+        def _run() -> dict:
+            step("Downloading video")
+            video_path = self.downloader.download(video_url)
+            step(f"Video ready: {video_path.name}")
 
-        def extract_frames():
-            step("Extracting video frames")
-            return self.extractor.extract_frames(
-                video_path,
-                self.config.work_dir / "frames" / Path(video_path).stem,
-                fps=self.config.fps,
-                max_frames=self.config.max_frames,
-                scale=self.config.frame_scale,
-                qscale=self.config.frame_quality,
-            )
+            def extract_frames():
+                step("Extracting video frames")
+                return self.extractor.extract_frames(
+                    video_path,
+                    self.config.work_dir / "frames" / Path(video_path).stem,
+                    fps=self.config.fps,
+                    max_frames=self.config.max_frames,
+                    scale=self.config.frame_scale,
+                    qscale=self.config.frame_quality,
+                )
 
-        def extract_audio():
-            try:
-                step("Extracting audio track")
-                return self.extractor.extract_audio(video_path)
-            except Exception as e:
-                logger.warning("Audio extraction failed: %s", e)
-                step("Audio extraction skipped or failed")
-                return None
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            frame_future = pool.submit(extract_frames)
-            audio_future = pool.submit(extract_audio)
-            frames = frame_future.result()
-            audio_path = audio_future.result()
-        step(f"Extracted {len(frames)} frame(s)")
-
-        step("Detecting scene changes")
-        scene_indices = detect_scenes_histogram(frames, self.config.scene_threshold)
-        step(f"Detected {len(scene_indices)} scene marker(s)")
-
-        step("Selecting representative frames")
-        sampled_frames = adaptive_sample(
-            frames,
-            scene_indices,
-            self.config.max_vision_frames,
-        )
-        frame_urls = [f"/work/frames/{Path(video_path).stem}/{f.name}" for f in sampled_frames]
-        step(f"Selected {len(sampled_frames)} frame(s) for vision", updates={"frames": frame_urls})
-
-        frames_per_batch = self.config.vision_batch_size
-        frame_groups = [
-            sampled_frames[i:i + frames_per_batch]
-            for i in range(0, len(sampled_frames), frames_per_batch)
-        ]
-
-        # Run vision analysis and audio transcription in parallel
-        step(f"Running vision analysis in {len(frame_groups)} batch(es)")
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            vision_future = pool.submit(self.vision.analyze_frames_batch, frame_groups)
-            
-            def transcribe_task():
-                if not audio_path:
-                    return ""
+            def extract_audio():
                 try:
-                    step("Transcribing audio")
-                    audio_result = self.transcriber.transcribe(audio_path)
-                    step("Audio transcription complete")
-                    return audio_result.get("full_text", "")
+                    step("Extracting audio track")
+                    return self.extractor.extract_audio(video_path)
                 except Exception as e:
-                    logger.warning("Transcription failed: %s", e)
-                    step("Audio transcription skipped or failed")
-                    return ""
-            
-            audio_future = pool.submit(transcribe_task)
-            
-            vision_results = vision_future.result()
-            transcript = audio_future.result()
+                    logger.warning("Audio extraction failed: %s", e)
+                    step("Audio extraction skipped or failed")
+                    return None
 
-        step(f"Vision returned {len(vision_results)} result(s)")
-        step("Merging visual and audio observations")
-        canonical = merge_observations(vision_results, transcript)
-        step("Visual and audio observations merged", updates={"canonical": canonical})
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                frame_future = pool.submit(extract_frames)
+                audio_future = pool.submit(extract_audio)
+                frames = frame_future.result()
+                audio_path = audio_future.result()
+            step(f"Extracted {len(frames)} frame(s)")
 
-        step("Generating styled captions")
-        captions = self.caption_gen.generate_all(canonical, requested_styles, progress=step)
-        step(f"Generated {len(captions)} caption(s)")
+            step("Detecting scene changes")
+            scene_indices = detect_scenes_histogram(frames, self.config.scene_threshold)
+            step(f"Detected {len(scene_indices)} scene marker(s)")
 
-        elapsed = time.time() - start_time
-        result = {
-            "task_id": task_id,
-            "captions": captions,
-            "canonical": canonical,
-            "frames": [f"/work/frames/{Path(video_path).stem}/{f.name}" for f in sampled_frames],
-        }
+            step("Selecting representative frames")
+            sampled_frames = adaptive_sample(
+                frames,
+                scene_indices,
+                self.config.max_vision_frames,
+            )
+            frame_urls = [f"/work/frames/{Path(video_path).stem}/{f.name}" for f in sampled_frames]
+            step(f"Selected {len(sampled_frames)} frame(s) for vision", updates={"frames": frame_urls})
 
-        self.cache.set_json(cache_key, result)
-        logger.info("Task %s complete in %.1fs", task_id, elapsed)
-        return result
+            frames_per_batch = self.config.vision_batch_size
+            frame_groups = [
+                sampled_frames[i:i + frames_per_batch]
+                for i in range(0, len(sampled_frames), frames_per_batch)
+            ]
+
+            # Run vision analysis and audio transcription in parallel
+            step(f"Running vision analysis in {len(frame_groups)} batch(es)")
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                vision_future = pool.submit(self.vision.analyze_frames_batch, frame_groups)
+                
+                def transcribe_task():
+                    if not audio_path:
+                        return ""
+                    try:
+                        step("Transcribing audio")
+                        audio_result = self.transcriber.transcribe(audio_path)
+                        step("Audio transcription complete")
+                        return audio_result.get("full_text", "")
+                    except Exception as e:
+                        logger.warning("Transcription failed: %s", e)
+                        step("Audio transcription skipped or failed")
+                        return ""
+                
+                audio_future = pool.submit(transcribe_task)
+                
+                vision_results = vision_future.result()
+                transcript = audio_future.result()
+
+            step(f"Vision returned {len(vision_results)} result(s)")
+            step("Merging visual and audio observations")
+            canonical = merge_observations(vision_results, transcript)
+            step("Visual and audio observations merged", updates={"canonical": canonical})
+
+            step("Generating styled captions")
+            captions = self.caption_gen.generate_all(canonical, requested_styles, progress=step)
+            step(f"Generated {len(captions)} caption(s)")
+
+            result = {
+                "task_id": task_id,
+                "captions": captions,
+                "canonical": canonical,
+                "frames": [f"/work/frames/{Path(video_path).stem}/{f.name}" for f in sampled_frames],
+            }
+
+            self.cache.set_json(cache_key, result)
+            logger.info("Task %s complete in %.1fs", task_id, time.time() - start_time)
+            return result
+
+        with ThreadPoolExecutor(max_workers=1) as exec:
+            future = exec.submit(_run)
+            try:
+                return future.result(timeout=timeout)
+            except concurrent.futures.TimeoutError:
+                elapsed = time.time() - start_time
+                logger.error(
+                    "Task %s timed out after %.1fs (limit %ds)",
+                    task_id, elapsed, timeout,
+                )
+                raise TimeoutError(
+                    f"Task {task_id} exceeded maximum runtime of {timeout}s"
+                )
 
     def cache_key_for_task(self, task: dict) -> str:
         payload = {
