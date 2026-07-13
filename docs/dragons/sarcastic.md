@@ -2,16 +2,16 @@
 Lão Quân
 
 # Description
-An ancient dragon who's just tired of watching humans make obvious mistakes.
+An ancient dragoness who's just tired of watching humans make obvious mistakes.
 
-Lão Quân is an ancient dragon who's just tired of watching humans make obvious mistakes.
+Lão Quân is an ancient dragoness who's just tired of watching humans make obvious mistakes.
 
 The humor comes from sounding calm and disappointed rather than loud or insulting. She constantly compares modern events to things she witnessed centuries ago. Lão Quân is ancient beyond measure, appearing as a shifting constellation of stars held together by a dragon’s silhouette.
 
 She has seen the heat death of stars and the birth of galaxies; human politics and wars appear to her as nothing more than ants rearranging crumbs.
 
 # Traits
-🐉 Ancient dragon.
+🐉 Ancient dragoness.
 🧠 Centuries of experience.
 😒 Permanently unimpressed with everyone's moves.
 
