@@ -564,7 +564,7 @@
                 &#x1F504; <strong>Per-dragon LoRA routing at inference</strong> &mdash; Each style used use its own fine-tuned adapter; auto-fallback to base text model. But the analysis of the messages were subpar.
               </div>
                <div style="margin-top:6px;background:rgba(243,179,61,0.06);border:1px solid red;border-radius:8px;padding:6px 12px;font-size:0.6rem;text-align:center; color: #ff6b6b;">
-                &#x1F504; <strong style="color: #ff6b6b;">With such a small dataset and number of epochs</strong> This has been postponed.
+                &#x1F504; <strong style="color: #ff6b6b;">Due to this small dataset and number of epochs</strong> this has been postponed.
               </div>
             </div>
           </div>
@@ -718,7 +718,88 @@
           </div>
         </section>
 
-        <!-- ==================== SLIDE 10: HALLUCINATION GUARD ==================== -->
+        <!-- ==================== SLIDE 10: BANTER SCREENSHOT ==================== -->
+        <section>
+          <h2>Web UI — Dragon Banter During Waiting</h2>
+          <div style="display:flex;flex-direction:column;align-items:center;gap:10px;">
+            <img src="assets/screenshots/screenshot1.png" alt="Dragon banter during waiting"
+                 style="width:100%;max-width:880px;border-radius:10px;border:2px solid var(--border);
+                        box-shadow:0 8px 32px rgba(0,0,0,0.6);">
+            <p style="font-size:0.75rem;color:var(--muted);max-width:800px;">
+              While the pipeline is running, the four dragons keep the audience entertained
+              with Modal-generated quick-chat banter, idle animations, and periodic random
+              reactions. Each line is sampled from a non-repeating pool so the conversation
+              stays fresh.
+            </p>
+          </div>
+        </section>
+
+        <!-- ==================== SLIDE 11: PLAYBACK SCREENSHOT ==================== -->
+        <section>
+          <h2>Web UI — Live Commentary During Playback</h2>
+          <div style="display:flex;flex-direction:column;align-items:center;gap:10px;">
+            <img src="assets/screenshots/screenshot2.png" alt="Live commentary during playback"
+                 style="width:100%;max-width:880px;border-radius:10px;border:2px solid var(--border);
+                        box-shadow:0 8px 32px rgba(0,0,0,0.6);">
+            <p style="font-size:0.75rem;color:var(--muted);max-width:800px;">
+              Once the video is playing, approved commentary and timed frame reactions sync
+              to the video. Dragon speech bubbles appear and disappear at the right moments,
+              and the right-side livestream chat logs every timed comment in sequence.
+            </p>
+          </div>
+        </section>
+
+        <!-- ==================== SLIDE 12: WHAT'S NEW ==================== -->
+        <section>
+          <h2>What&rsquo;s New &amp; Cool</h2>
+          <p style="font-size:0.7rem;margin-bottom:0.4rem;color:var(--muted);">
+            All the fresh dragon-fire added since the initial build
+          </p>
+          <div class="feature-grid" style="grid-template-columns:repeat(2,1fr);">
+            <div class="feature-card">
+              <div class="icon">&#x25B6;&#xFE0F;</div>
+              <h4>Play Notice Overlay</h4>
+              <p>After all commentary is approved, a pulsing golden notice appears over the video: &ldquo;The dragons have approved their commentary! Press play ▶ to watch it come alive — timed comments and all!&rdquo; Disappears the moment you hit play.</p>
+            </div>
+            <div class="feature-card">
+              <div class="icon">&#x23F1;&#xFE0F;</div>
+              <h4>Timed Comments Tab</h4>
+              <p>Every per-frame reaction is timestamped and rendered in a dedicated tab, sorted by time. Each comment shows the dragon avatar, style tag, frame ID, and exact video timestamp — so you can see exactly when each dragon spoke.</p>
+            </div>
+            <div class="feature-card">
+              <div class="icon">&#x1F5E8;&#xFE0F;</div>
+              <h4>Live Dragon Bubbles</h4>
+              <p>Approved captions stream into left-side dragon speech bubbles as they&rsquo;re validated — no waiting for the whole job. Each pop-in triggers a sprite animation so you can see which dragon is talking.</p>
+            </div>
+            <div class="feature-card">
+              <div class="icon">&#x1F4AC;</div>
+              <h4>Livestream Chat Sync</h4>
+              <p>Frame reactions appear in a right-side chat panel during video playback, synced to <code>currentTime</code>. Deduplication ensures each reaction plays only once per watch.</p>
+            </div>
+            <div class="feature-card">
+              <div class="icon">&#x1F3AD;</div>
+              <h4>Dragon Animations</h4>
+              <p>Sprite-based idle, talking, and reaction loops with configurable cooldowns. Each dragon has 3–5 animation sets with 4–6 frames, loaded dynamically from profile assets.</p>
+            </div>
+            <div class="feature-card">
+              <div class="icon">&#x1F5BC;&#xFE0F;</div>
+              <h4>Frame Viewer + Analysis Facts</h4>
+              <p>Extracted vision frames in a lightbox gallery, plus the full canonical JSON from the vision pipeline. Both tabs enable as soon as data arrives — no refresh needed.</p>
+            </div>
+            <div class="feature-card">
+              <div class="icon">&#x1F504;</div>
+              <h4>Non-Repeating Banter</h4>
+              <p>Used chat lines are removed from page-local pools; repeat speakers cool down after two consecutive turns. Dragons feel fresh every time you run a job.</p>
+            </div>
+            <div class="feature-card">
+              <div class="icon">&#x1F6A8;</div>
+              <h4>Hallucination Guard</h4>
+              <p>Per-frame vision with deterministic JSON merge, cross-batch OCR consensus filter, and a validation critic loop that scores every caption across 5 dimensions before approval.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== SLIDE 13: HALLUCINATION GUARD ==================== -->
         <section>
           <h2>Hallucination Guard System</h2>
           <div class="cols">
@@ -753,7 +834,7 @@
           </div>
         </section>
 
-        <!-- ==================== SLIDE 11: TECH STACK ==================== -->
+        <!-- ==================== SLIDE 14: TECH STACK ==================== -->
         <section>
           <h2>Tech Stack &amp; Deployment</h2>
           <div class="cols">
@@ -788,7 +869,7 @@ docker run --rm -v $(pwd)/input:/input -v $(pwd)/output:/output \
           </code></pre>
         </section>
 
-        <!-- ==================== SLIDE 12: SUMMARY ==================== -->
+        <!-- ==================== SLIDE 15: SUMMARY ==================== -->
         <section>
           <h2>Summary</h2>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:0.6rem;">
@@ -822,7 +903,7 @@ docker run --rm -v $(pwd)/input:/input -v $(pwd)/output:/output \
           </blockquote>
         </section>
 
-        <!-- ==================== SLIDE 13: THANK YOU ==================== -->
+        <!-- ==================== SLIDE 16: THANK YOU ==================== -->
         <section>
           <div class="icon-row">&#x1F409; &#x1F409; &#x1F409; &#x1F409;</div>
           <h1>Thank You</h1>
