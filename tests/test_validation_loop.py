@@ -380,7 +380,7 @@ class ValidationLoopTests(unittest.TestCase):
         sarcastic = get_style_by_key("sarcastic")
         self.assertIsNotNone(sarcastic)
         self.assertEqual(sarcastic.character_name, "Lão Quân")
-        self.assertIn("Ancient dragon.", sarcastic.traits)
+        self.assertIn("Ancient dragoness.", sarcastic.traits)
         self.assertIn("I left my cave for this.", sarcastic.canned_responses)
 
         tech = get_style_by_key("humorous_tech")
