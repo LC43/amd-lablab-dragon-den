@@ -615,14 +615,33 @@ def create_app(
             lora_models=config.lora_models,
             use_lora=config.use_lora,
         )
-        try:
-            text = generator.generate_quick_chat_reply(source_style, source_text, reply_style)
-        except Exception as exc:
-            logger.warning("Quick-chat reply generation failed: %s", exc)
-            text = fallback_quick_chat_reply(reply_style)
 
-        if quick_chat_reply_copies_source(text, source_text):
-            return Response(status_code=204)
+        MAX_REPLY_RETRIES = 3
+        text = None
+        for attempt in range(MAX_REPLY_RETRIES):
+            try:
+                candidate = generator.generate_quick_chat_reply(source_style, source_text, reply_style)
+            except Exception as exc:
+                logger.warning(
+                    "Quick-chat reply attempt %d/%d failed: %s",
+                    attempt + 1, MAX_REPLY_RETRIES, exc,
+                )
+                continue
+
+            if quick_chat_reply_copies_source(candidate, source_text):
+                logger.info(
+                    "Quick-chat reply attempt %d/%d copies source, retrying",
+                    attempt + 1, MAX_REPLY_RETRIES,
+                )
+                continue
+
+            text = candidate
+            break
+
+        if text is None:
+            text = fallback_quick_chat_reply(reply_style)
+            if quick_chat_reply_copies_source(text, source_text):
+                return Response(status_code=204)
 
         return QuickChatReplyResponse(
             style=reply_style.key,

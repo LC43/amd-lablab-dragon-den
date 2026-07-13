@@ -346,7 +346,8 @@ class DragonBCaptionGenerator:
             f"{self._build_profile(reply_style)}\n\n"
             "You are casually idle-chatting with another selected dragon while a video job runs.\n"
             "Reply in character to the latest line. Output one short raw dialogue line only.\n"
-            "Do not write JSON, markdown, labels, greetings, stage directions, speaker names, or metadata."
+            "Do not write JSON, markdown, labels, greetings, stage directions, speaker names, or metadata.\n"
+            "Wrap your reply in <<<< and >>>> markers."
         )
         user_prompt = (
             f"The original dragon is {source_name} ({source_style.name}).\n"

@@ -244,7 +244,11 @@ def test_quick_chat_reply_returns_mocked_llm_payload(tmp_path: Path, monkeypatch
 
 
 def test_quick_chat_reply_suppresses_exact_copied_reply(tmp_path: Path, monkeypatch):
+    call_count = 0
+
     def fake_generate(self, source_style, source_text, reply_style):
+        nonlocal call_count
+        call_count += 1
         return source_text
 
     monkeypatch.setattr(web.DragonBCaptionGenerator, "generate_quick_chat_reply", fake_generate)
@@ -259,12 +263,20 @@ def test_quick_chat_reply_suppresses_exact_copied_reply(tmp_path: Path, monkeypa
         },
     )
 
-    assert response.status_code == 204
-    assert response.content == b""
+    assert call_count == 3
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["style"] == "sarcastic"
+    assert payload["reply_to_text"] == "Processing is underway."
+    assert payload["text"]
 
 
 def test_quick_chat_reply_suppresses_normalized_copied_reply(tmp_path: Path, monkeypatch):
+    call_count = 0
+
     def fake_generate(self, source_style, source_text, reply_style):
+        nonlocal call_count
+        call_count += 1
         return 'reply: "processing is underway!"'
 
     monkeypatch.setattr(web.DragonBCaptionGenerator, "generate_quick_chat_reply", fake_generate)
@@ -279,8 +291,12 @@ def test_quick_chat_reply_suppresses_normalized_copied_reply(tmp_path: Path, mon
         },
     )
 
-    assert response.status_code == 204
-    assert response.content == b""
+    assert call_count == 3
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["style"] == "sarcastic"
+    assert payload["reply_to_text"] == "Processing is underway."
+    assert payload["text"]
 
 
 def test_quick_chat_reply_falls_back_to_canned_response(tmp_path: Path, monkeypatch):
