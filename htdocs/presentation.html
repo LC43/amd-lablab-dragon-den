@@ -339,6 +339,9 @@
               <p style="margin-top:0.6rem;font-size:0.75rem;color:var(--muted);">
                 <strong>Constraints:</strong> 10 min runtime &bull; hidden 12-clip evaluation set &bull; strict JSON output &bull; LLM-Judge scores accuracy &amp; style match
               </p>
+              <p style="margin-top:0.4rem;font-size:0.72rem;color:var(--dragon-green);">
+                <strong>Submission strategy:</strong> optimize for hidden-set generalization, factual grounding, style match, and always returning every requested style.
+              </p>
             </div>
             <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:8px;padding:12px;">
               <h4 style="margin-bottom:6px;">Scoring</h4>
@@ -582,7 +585,7 @@
           <h2>Pipeline Architecture: Phase A</h2>
           <p style="font-size:0.7rem;margin-bottom:0.2rem;color:var(--muted);">Video URL to grounded canonical observations</p>
           <div style="background:rgba(243,179,61,0.06);border:1px solid var(--dragon-gold);border-radius:6px;padding:3px 10px;font-size:0.6rem;text-align:center;margin-bottom:0.3rem;display:inline-block;align-self:center;">
-            &#x23F1; Hard 10-minute timeout per task &mdash; fail-fast with partial results
+            &#x23F1; Docker counts input video tasks before budgeting Phase B retries
           </div>
           <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:8px;padding:16px 12px;">
             <div class="arch-flow">
@@ -598,7 +601,7 @@
               <div style="background:rgba(126,213,111,0.08);border:1px solid var(--dragon-green);border-radius:6px;padding:8px 14px;font-size:0.7rem;">
                 <strong style="color:var(--dragon-green);">Pipeline Phase A</strong><br>
                 kimi-k2p6 &mdash; Vision Analysis<br>
-                <small>Single-frame facts &rarr; deterministic JSON</small>
+                <small>Tagged per-frame facts &rarr; deterministic JSON</small>
               </div>
               <div style="font-size:1.2rem;color:var(--muted);align-self:center;">+</div>
               <div style="background:rgba(188,140,255,0.08);border:1px solid #bc8cff;border-radius:6px;padding:8px 14px;font-size:0.7rem;">
@@ -615,7 +618,7 @@
           <div class="cols" style="margin-top:8px;gap:10px;font-size:0.65rem;">
             <div>
               <h4>Phase A &mdash; kimi-k2p6 (Vision)</h4>
-              <p>Analyzes one representative frame per call and returns constrained tagged facts: subjects, actions, objects, OCR, camera movement, and scene details. Python deterministically normalizes and merges those facts into canonical JSON.</p>
+              <p>Analyzes selected representative frames in one request and returns a separate constrained tagged block per frame: subjects, actions, objects, OCR, camera movement, and scene details. Python matches by frame ID, then normalizes and merges those facts into canonical JSON.</p>
               <p style="margin-top:4px;"><strong>Boundary Checks:</strong> Single-frame no-bleed analysis, deterministic schema construction, and cross-batch OCR hallucination filtering.</p>
             </div>
             <div>
@@ -625,7 +628,7 @@
             </div>
           </div>
           <div style="margin-top:6px;background:rgba(243,179,61,0.06);border:1px solid var(--dragon-gold);border-radius:8px;padding:6px 12px;font-size:0.6rem;text-align:center;">
-            &#x23F1; Pipeline enforces hard <strong style="color:var(--dragon-gold);">10-minute timeout</strong> per task &mdash; fails gracefully with partial results
+            &#x23F1; Phase B targets <strong style="color:var(--dragon-gold);">MAX_TOTAL_DURATION_SEC - 30s</strong>, then divides remaining retry time by input video task count
           </div>
         </section>
 
@@ -634,8 +637,8 @@
           <h2>Pipeline Architecture: Phase B</h2>
           <p style="font-size:0.7rem;margin-bottom:0.2rem;color:var(--muted);">Canonical observations to validated dragon commentary</p>
           <div style="background:rgba(126,213,111,0.08);border:1px solid var(--dragon-green);border-radius:8px;padding:8px 14px;margin-bottom:8px;font-size:0.72rem;text-align:center;">
-            <strong style="color:var(--dragon-green);">Default recommended option:</strong>
-            Avoid repeated topics so non-formal dragons choose different visible objects or OCR details when accurate alternatives exist.
+            <strong style="color:var(--dragon-green);">Docker default:</strong>
+            <code style="font-size:0.62rem;">UNREPEATED_TOPIC=false</code>, so four dragons run in parallel and share one video-task retry budget.
           </div>
           <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:8px;padding:16px 12px;">
             <div class="arch-flow">
@@ -653,17 +656,17 @@
           <div class="cols" style="margin-top:8px;gap:10px;font-size:0.65rem;">
             <div>
               <h4>Styled Caption Generation</h4>
-              <p>Transforms canonical observations into four styled captions. Each dragon persona is loaded from rich profile data with personality traits, canned responses, Modal quick-chat pools, and animation sprites.</p>
-              <p style="margin-top:4px;"><strong>LoRA Routing:</strong> Each style can route to a fine-tuned Qwen3-1.7B LoRA adapter via <code style="font-size:0.55rem;">LORA_MODELS</code> env var, with automatic fallback.</p>
+              <p>Transforms canonical observations into four styled captions. With topic de-duplication off, all styles run concurrently using <code style="font-size:0.55rem;">MAX_WORKERS</code>.</p>
+              <p style="margin-top:4px;"><strong>LoRA Routing:</strong> Fine-tuned Qwen3-1.7B adapters remain optional; the default submission path uses the base text model for hidden-clip reliability.</p>
             </div>
             <div>
-              <h4>Avoid Repeated Topics</h4>
-              <p><strong>Default Phase B choice:</strong> keep the <em>Avoid repeated topics</em> option on for livelier multi-dragon output. Approved non-formal captions share covered object/OCR topics, so later dragons avoid repeating the same visible detail.</p>
-              <p style="margin-top:4px;"><strong>Validation:</strong> 5-dimension weighted rubric plus topic coverage. Low scores or duplicate covered topics trigger regeneration with specific feedback.</p>
+              <h4>Validation + Recovery</h4>
+              <p><strong>Accuracy and style gate:</strong> 5-dimension weighted rubric checks factuality, tone, specificity, hallucination control, and completeness before approval.</p>
+              <p style="margin-top:4px;"><strong>Budgeting:</strong> Phase B reserves 30s for shutdown/output, divides remaining time by input video tasks, and keeps the last usable failed commentary if retry time runs out.</p>
             </div>
           </div>
           <div style="margin-top:6px;background:rgba(243,179,61,0.06);border:1px solid var(--dragon-gold);border-radius:8px;padding:6px 12px;font-size:0.6rem;text-align:center;">
-            &#x1F504; Formal captions stay factual; non-formal dragons are nudged toward fresher, non-duplicative angles.
+            &#x1F504; Optional topic de-duplication can be enabled for demos, but it runs sequentially because later dragons depend on earlier approved topics.
           </div>
         </section>
 
@@ -673,8 +676,8 @@
           <div class="feature-grid">
             <div class="feature-card">
               <div class="icon">&#x1F50D;</div>
-              <h4>Per-Frame Vision Boundary</h4>
-              <p>Each selected frame is analyzed independently. The VLM returns tagged facts only; deterministic code builds the final JSON so reasoning text cannot corrupt the schema.</p>
+              <h4>Tagged Frame Facts</h4>
+              <p>Selected frames are analyzed together, but each frame must return its own tagged fact block. Deterministic code builds the final JSON so reasoning text cannot corrupt the schema.</p>
             </div>
             <div class="feature-card">
               <div class="icon">&#x2712;&#xFE0F;</div>
@@ -684,7 +687,7 @@
             <div class="feature-card">
               <div class="icon">&#x1F504;</div>
               <h4>Validation Critic Loop</h4>
-              <p>5-dimension weighted rubric plus object/OCR topic coverage across non-formal dragons. Duplicate visible details are returned to the model so the next try can pick a fresher topic.</p>
+              <p>5-dimension weighted rubric checks factuality and tone. It distinguishes grounded style metaphors from literal unsupported facts, then revises or falls back safely.</p>
             </div>
             <div class="feature-card">
               <div class="icon">&#x1F4E6;</div>
@@ -697,9 +700,9 @@
               <p>PySceneDetect identifies scene transitions; representative frames are selected per scene. Falls back to uniform 1 FPS sampling when needed.</p>
             </div>
             <div class="feature-card">
-              <div class="icon">&#x1F310;</div>
-              <h4>Web UI + Live Preview</h4>
-              <p>Full FastAPI web server with dragon selector, livestream chat overlay, timed commentary sync, frame viewer, and canonical JSON inspector. Approved captions stream live into left-side dragon bubbles.</p>
+              <div class="icon">&#x1F3C1;</div>
+              <h4>Judge-Ready Defaults</h4>
+              <p>Docker defaults prioritize hidden-set scoring: all requested styles, parallel caption generation, valid JSON, task-count-aware Phase B retry budgeting, and model-call logs.</p>
             </div>
           </div>
         </section>
@@ -835,9 +838,9 @@
           <h2>Hallucination Guard System</h2>
           <div class="cols">
             <div>
-              <h4>Single-Frame Deterministic Vision</h4>
+              <h4>Deterministic Vision Boundary</h4>
               <ol style="font-size:0.7rem;line-height:1.5;">
-                <li><strong>One frame per call</strong> &mdash; no cross-frame context or identity bleed</li>
+                <li><strong>Tagged block per frame</strong> &mdash; selected frames are batched, but parsed independently by frame ID</li>
                 <li><strong>Tagged facts</strong> &mdash; subjects, actions, objects, OCR, scene, and camera fields</li>
                 <li><strong>Deterministic normalization</strong> &mdash; Python maps facts into the canonical JSON schema</li>
                 <li><strong>Frame fallback</strong> &mdash; malformed analysis retries once, then becomes an empty observation</li>
@@ -856,10 +859,12 @@
                 <p style="font-size:0.75rem;margin:4px 0 0;color:var(--dragon-gold);font-weight:700;">Before</p>
                 <p style="font-size:0.65rem;margin:2px 0;color:var(--muted);">Batch JSON prompts can spill reasoning text or hallucinated aggregation</p>
                 <p style="font-size:0.75rem;margin:10px 0 0;color:var(--dragon-green);font-weight:700;">After</p>
-                <p style="font-size:0.65rem;margin:2px 0;color:var(--muted);">Per-frame facts + deterministic merge keep the final JSON controlled</p>
+                <p style="font-size:0.65rem;margin:2px 0;color:var(--muted);">Tagged frame facts + deterministic merge keep the final JSON controlled</p>
+                <p style="font-size:0.75rem;margin:10px 0 0;color:var(--dragon-green);font-weight:700;">Caption Guard</p>
+                <p style="font-size:0.65rem;margin:2px 0;color:var(--muted);">Validation allows grounded metaphors, rejects literal unsupported facts, and keeps the last usable commentary when Phase B retry time runs out</p>
               </div>
               <div style="margin-top:8px;background:var(--bg-card);border:1px solid var(--border);border-radius:8px;padding:10px;">
-                <p style="font-size:0.6rem;margin:0;color:var(--muted);">11 boundary tests covering per-frame analysis, tagged parsing, deterministic normalization, cache migration, OCR filtering, JSON repair, and frame scaling</p>
+                <p style="font-size:0.6rem;margin:0;color:var(--muted);">Logs include parsed frame observations plus the backend/model used for vision, caption generation, validation, and Whisper.</p>
               </div>
             </div>
           </div>
@@ -885,9 +890,11 @@
               <h4>Key Design Decisions</h4>
               <ul>
                 <li><strong>Separate perception from schema</strong> &mdash; VLMs describe single-frame facts; deterministic code owns canonical JSON construction</li>
+                <li><strong>Parallel by default</strong> &mdash; style captions run concurrently unless optional topic de-duplication is enabled</li>
+                <li><strong>Task-count retry budget</strong> &mdash; Phase B divides remaining batch time by input video tasks, not by dragons</li>
                 <li><strong>Dragon personas</strong> &mdash; Rich markdown profiles plus categorized Modal quick-chat pools and animations loaded dynamically</li>
                 <li><strong>Cache-everything</strong> &mdash; Avoids redundant API calls; versioned migration for schema updates</li>
-                <li><strong>Adaptive frame scaling</strong> &mdash; Configurable resolution (1280px default) for optimal OCR quality vs API cost</li>
+                <li><strong>Model-call transparency</strong> &mdash; logs show frame facts and each backend/model ping</li>
                 <li><strong>No framework bloat</strong> &mdash; Vanilla JS frontend, minimal dependencies</li>
               </ul>
             </div>
@@ -911,9 +918,9 @@ docker run --rm -v $(pwd)/input:/input -v $(pwd)/output:/output \
                 <li>Four distinct dragon personalities with rich profiles</li>
                 <li>Per-frame vision system with deterministic JSON construction</li>
                 <li>Cross-batch OCR consensus filtering</li>
-                <li>Validation critic loop with weighted scoring and topic coverage</li>
+                <li>Validation critic loop with metaphor-aware factuality checks</li>
+                <li>Parallel caption generation with task-count-aware Phase B retry recovery</li>
                 <li>Interactive web UI with timed commentary overlay and Modal-powered intro/waiting chat</li>
-                <li>Comprehensive test suite</li>
               </ul>
             </div>
             <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:8px;padding:14px;">
@@ -921,11 +928,12 @@ docker run --rm -v $(pwd)/input:/input -v $(pwd)/output:/output \
               <ul style="font-size:0.7rem;line-height:1.5;">
                 <li>&#x2705; Reads <code>/input/tasks.json</code>, writes <code>/output/results.json</code></li>
                 <li>&#x2705; Supports all four required styles</li>
-                <li>&#x2705; 10-minute runtime compliant</li>
+                <li>&#x2705; 10-minute runtime target with 30s shutdown/output reserve</li>
                 <li>&#x2705; Generalizes beyond example clips</li>
                 <li>&#x2705; Exit code 0 on success</li>
                 <li>&#x2705; Valid JSON output with all styles per clip</li>
                 <li>&#x2705; Uses Fireworks AI API &mdash; kimi-k2p6 (vision) + deepseek-v4-pro (text)</li>
+                <li>&#x2705; Logs frame facts and model routing for auditability</li>
               </ul>
             </div>
           </div>
