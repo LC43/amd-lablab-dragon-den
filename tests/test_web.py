@@ -12,12 +12,13 @@ class NoopExecutor:
         return None
 
 
-def make_client(tmp_path: Path, executor=None) -> TestClient:
+def make_client(tmp_path: Path, executor=None, config_factory=None) -> TestClient:
     params = web.WebParams(
         project_root=tmp_path,
         web_dir=tmp_path / "htdocs",
         assets_dir=tmp_path / "assets",
         job_dir=tmp_path / "web_jobs",
+        config_factory=config_factory or web.Config.from_env,
     )
     return TestClient(web.create_app(params=params, executor=executor or NoopExecutor()))
 
@@ -167,6 +168,163 @@ def test_get_quick_chat_samples_from_asset_with_limit(tmp_path: Path):
     assert payload["humorous_tech"]["messages"] == ["tech wait 1"]
     assert payload["humorous_non_tech"]["introductions"] == []
     assert len(payload["humorous_non_tech"]["messages"]) == 2
+
+
+def test_quick_chat_reply_rejects_unknown_styles(tmp_path: Path):
+    client = make_client(tmp_path)
+
+    response = client.post(
+        "/api/dragons/quick-chat/reply",
+        json={
+            "source_style": "formal",
+            "source_text": "Processing is underway.",
+            "reply_style": "nope",
+        },
+    )
+
+    assert response.status_code == 422
+
+
+def test_quick_chat_reply_rejects_same_style(tmp_path: Path):
+    client = make_client(tmp_path)
+
+    response = client.post(
+        "/api/dragons/quick-chat/reply",
+        json={
+            "source_style": "formal",
+            "source_text": "Processing is underway.",
+            "reply_style": "formal",
+        },
+    )
+
+    assert response.status_code == 422
+
+
+def test_quick_chat_reply_rejects_empty_source_text(tmp_path: Path):
+    client = make_client(tmp_path)
+
+    response = client.post(
+        "/api/dragons/quick-chat/reply",
+        json={
+            "source_style": "formal",
+            "source_text": "",
+            "reply_style": "sarcastic",
+        },
+    )
+
+    assert response.status_code == 422
+
+
+def test_quick_chat_reply_returns_mocked_llm_payload(tmp_path: Path, monkeypatch):
+    calls = []
+
+    def fake_generate(self, source_style, source_text, reply_style):
+        calls.append((source_style.key, source_text, reply_style.key))
+        return "Naturally, the obvious has achieved enlightenment."
+
+    monkeypatch.setattr(web.DragonBCaptionGenerator, "generate_quick_chat_reply", fake_generate)
+    client = make_client(tmp_path, config_factory=lambda: web.Config())
+
+    response = client.post(
+        "/api/dragons/quick-chat/reply",
+        json={
+            "source_style": "formal",
+            "source_text": "Processing. Initial observations indicate activity.",
+            "reply_style": "sarcastic",
+        },
+    )
+
+    assert response.status_code == 200
+    assert calls == [("formal", "Processing. Initial observations indicate activity.", "sarcastic")]
+    assert response.json() == {
+        "style": "sarcastic",
+        "text": "Naturally, the obvious has achieved enlightenment.",
+        "reply_to_text": "Processing. Initial observations indicate activity.",
+    }
+
+
+def test_quick_chat_reply_suppresses_exact_copied_reply(tmp_path: Path, monkeypatch):
+    def fake_generate(self, source_style, source_text, reply_style):
+        return source_text
+
+    monkeypatch.setattr(web.DragonBCaptionGenerator, "generate_quick_chat_reply", fake_generate)
+    client = make_client(tmp_path, config_factory=lambda: web.Config())
+
+    response = client.post(
+        "/api/dragons/quick-chat/reply",
+        json={
+            "source_style": "formal",
+            "source_text": "Processing is underway.",
+            "reply_style": "sarcastic",
+        },
+    )
+
+    assert response.status_code == 204
+    assert response.content == b""
+
+
+def test_quick_chat_reply_suppresses_normalized_copied_reply(tmp_path: Path, monkeypatch):
+    def fake_generate(self, source_style, source_text, reply_style):
+        return 'reply: "processing is underway!"'
+
+    monkeypatch.setattr(web.DragonBCaptionGenerator, "generate_quick_chat_reply", fake_generate)
+    client = make_client(tmp_path, config_factory=lambda: web.Config())
+
+    response = client.post(
+        "/api/dragons/quick-chat/reply",
+        json={
+            "source_style": "formal",
+            "source_text": "Processing is underway.",
+            "reply_style": "sarcastic",
+        },
+    )
+
+    assert response.status_code == 204
+    assert response.content == b""
+
+
+def test_quick_chat_reply_falls_back_to_canned_response(tmp_path: Path, monkeypatch):
+    def fake_generate(self, source_style, source_text, reply_style):
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr(web.DragonBCaptionGenerator, "generate_quick_chat_reply", fake_generate)
+    client = make_client(tmp_path, config_factory=lambda: web.Config())
+
+    response = client.post(
+        "/api/dragons/quick-chat/reply",
+        json={
+            "source_style": "formal",
+            "source_text": "Processing is underway.",
+            "reply_style": "sarcastic",
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["style"] == "sarcastic"
+    assert payload["reply_to_text"] == "Processing is underway."
+    assert payload["text"]
+
+
+def test_quick_chat_reply_suppresses_copied_fallback(tmp_path: Path, monkeypatch):
+    def fake_generate(self, source_style, source_text, reply_style):
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr(web.DragonBCaptionGenerator, "generate_quick_chat_reply", fake_generate)
+    monkeypatch.setattr(web, "fallback_quick_chat_reply", lambda style: "Processing is underway.")
+    client = make_client(tmp_path, config_factory=lambda: web.Config())
+
+    response = client.post(
+        "/api/dragons/quick-chat/reply",
+        json={
+            "source_style": "formal",
+            "source_text": "Processing is underway.",
+            "reply_style": "sarcastic",
+        },
+    )
+
+    assert response.status_code == 204
+    assert response.content == b""
 
 
 def test_create_job_persists_queued_job_without_running_worker(
@@ -397,10 +555,19 @@ def test_job_runner_merges_partial_caption_updates(tmp_path: Path):
 
         def process_task(self, task, progress=None):
             progress("Formal approved", {"captions": {"formal": "A formal caption."}})
+            progress("Frame one", {"frame_reactions": [{"frame_id": "frame_000001", "text": "First"}]})
+            progress("Frame two", {"frame_reactions": [{"frame_id": "frame_000012", "text": "Second"}]})
             progress("Formal validation", {"validation_events": [{"type": "validation_result", "style": "formal"}]})
             progress("Sarcastic approved", {"captions": {"sarcastic": "A sarcastic caption."}})
             progress("Sarcastic validation", {"validation_events": [{"type": "validation_result", "style": "sarcastic"}]})
-            return {"task_id": task["task_id"], "captions": {"formal": "A formal caption."}}
+            return {
+                "task_id": task["task_id"],
+                "captions": {"formal": "A formal caption."},
+                "frame_reactions": [
+                    {"frame_id": "frame_000001", "text": "First"},
+                    {"frame_id": "frame_000024", "text": "Third"},
+                ],
+            }
 
     params = web.WebParams(
         project_root=tmp_path,
@@ -433,4 +600,9 @@ def test_job_runner_merges_partial_caption_updates(tmp_path: Path):
     assert job["validation_events"] == [
         {"type": "validation_result", "style": "formal"},
         {"type": "validation_result", "style": "sarcastic"},
+    ]
+    assert job["frame_reactions"] == [
+        {"frame_id": "frame_000001", "text": "First"},
+        {"frame_id": "frame_000012", "text": "Second"},
+        {"frame_id": "frame_000024", "text": "Third"},
     ]
