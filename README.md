@@ -62,7 +62,7 @@ Override any model with these env vars:
 | `ENABLE_CACHING` | `true` | Enable disk caching |
 | `MAX_TOTAL_DURATION_SEC` | `600` | Hard timeout per task (10 min) |
 | `MAX_VISION_FRAMES` | `24` | Max frames sent to vision model |
-| `VISION_BATCH_SIZE` | `16` | Frames per deterministic merge group; each selected frame is analyzed independently |
+| `VISION_BATCH_SIZE` | `16` | Legacy compatibility setting; all selected frames are now sent in one vision request |
 | `LORA_MODELS` | `{}` | JSON dict mapping style keys to LoRA model IDs (e.g. `{"formal":"ft-model-id"}`) |
 | `USE_LORA` | `false` | Enable per-style LoRA model routing (experimental); default uses base text model |
 | `UNREPEATED_TOPIC` | `false` | When enabled, non-formal dragons avoid repeating object/OCR topics already covered by another dragon |
@@ -157,7 +157,7 @@ tasks.json → Downloader → FFmpeg → Scene Detection
                                                                      results.json
 ```
 
-- **Dragon A (Vision)**: **kimi-k2p6** analyzes one representative frame at a time and returns constrained tagged visual facts only. Python then deterministically parses, normalizes, and merges those frame facts into the existing structured JSON schema (subjects, actions, objects, OCR, camera). This avoids asking the VLM to generate the final JSON and prevents multi-frame reasoning bleed.
+- **Dragon A (Vision)**: **kimi-k2p6** receives all representative frames in one request and returns a separate constrained tagged-facts block for each frame. Python matches blocks by frame ID, then deterministically parses, normalizes, and merges them into the existing structured JSON schema (subjects, actions, objects, OCR, camera).
 - **Whisper**: Audio transcription via `faster-whisper`
 - **Merger**: Combines visual observations and audio transcript into a unified canonical JSON
 - **Dragon B (Text)**: **deepseek-v4-pro** (or per-style LoRA adapters) generates styled captions (Trí Long, Lão Quân, Gemma Trí Tech, Du Rong) from the canonical JSON. Each style can route to a dedicated fine-tuned LoRA model via the `LORA_MODELS` env var, with automatic fallback to the base text model.
