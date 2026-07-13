@@ -2,7 +2,7 @@
 
 **AMD AI Hackathon — Track 2: Video Captioning Agent**
 
-A Dockerized AI agent that watches video clips and generates captions in four distinct styles. Built for the AMD Developer Hackathon Act II.
+A Dockerized video-captioning agent that turns short clips into four style-specific commentaries. The pipeline first extracts grounded visual facts from representative frames, then generates concise captions in formal, sarcastic, humorous-tech, and humorous-non-tech voices.
 
 ## Quick Start (Docker)
 
@@ -67,16 +67,16 @@ Override any model with these env vars:
 | `USE_LORA` | `false` | Enable per-style LoRA model routing (experimental); default uses base text model |
 | `UNREPEATED_TOPIC` | `false` | When enabled, non-formal dragons avoid repeating object/OCR topics already covered by another dragon |
 
-## Judge Notes
+## Evaluation Notes
 
-The Track 2 score is driven by caption accuracy and style match across hidden clips. The submitted default path is tuned for that evaluation shape:
+The Track 2 score is driven by caption accuracy and style match across hidden clips. The default batch path is tuned for that evaluation shape:
 
 - **Accuracy first**: Kimi analyzes selected frames into constrained per-frame tagged fact blocks. Python matches each block by frame ID and deterministically builds the canonical JSON used by every caption.
 - **Style without losing facts**: Each dragon receives the same canonical facts but a different persona/style prompt. Humorous tech analogies are allowed only when anchored to real visible details.
 - **Completeness under timeout**: Docker counts the video tasks in `/input/tasks.json` before processing. When Phase B starts, it targets `MAX_TOTAL_DURATION_SEC - 30s` for shutdown/output, divides the remaining batch time by the number of input video tasks, and gives that task-level retry budget to all dragons for that video. If validation fails and the Phase B retry budget is gone, the last usable generated commentary is returned; local fallback is reserved for cases where no usable model commentary exists.
 - **Parallel by default**: Docker defaults to `UNREPEATED_TOPIC=false`, so style captions run concurrently using `MAX_WORKERS`. The Phase B retry budget is divided by video task count, not by dragon/style count. Optional topic de-duplication can be enabled, but it runs sequentially because later dragons depend on earlier approved topics.
 - **Observable model routing**: Logs show each frame-analysis result and which backend/model is called for vision, caption generation, validation, and Whisper.
-- **LoRA is optional**: Fine-tuned adapters were explored and remain routable with `USE_LORA=true`, but the default submission path uses the base Fireworks text model for reliability on hidden clips.
+- **LoRA is optional**: Fine-tuned adapters were explored and remain routable with `USE_LORA=true`, but the default batch path uses the base Fireworks text model for reliability on hidden clips.
 
 ## Input Format (`/input/tasks.json`)
 
@@ -119,7 +119,7 @@ This hackathon arrived at the perfect moment. I've been developing **Caro5**, a 
 | Validation critic loop | Analysis quality scoring |
 | Web UI with timed overlay | Interactive move-by-move review |
 
-The same architecture that watches a video and generates styled captions can watch a Caro5 game and generate styled commentary — teaching newcomers the fundamentals and helping seasoned players identify missed threats and better lines.
+The same two-phase architecture can analyze a Caro5 game instead of a video clip: Phase A would extract board-state facts, and Phase B would turn those facts into styled coaching commentary for new players and experienced reviewers.
 
 ## Competition Rules
 
@@ -131,47 +131,30 @@ The same architecture that watches a video and generates styled captions can wat
 - ✅ Image size 1.37GB (under 10GB limit)
 - ✅ Generalizes beyond example clips
 
-## Submission
-
-Push to GitHub Container Registry and submit the image reference:
-
-```bash
-# 1. Authenticate (create a token at github.com/settings/tokens → write:packages)
-echo "ghp_your_token" | docker login ghcr.io -u your_username --password-stdin
-
-# 2. Tag & push
-docker tag dragon-commentary ghcr.io/your-username/dragon-commentary:latest
-docker push ghcr.io/your-username/dragon-commentary:latest
-```
-
-Then enter `ghcr.io/your-username/dragon-commentary:latest` in the submission field.
-
 ## Architecture
 
 ```
-tasks.json → Downloader → FFmpeg → Scene Detection
-                                        ↓
-                                  Representative Frames
-                                        ↓
-                         Dragon A (single-frame VLM facts)
-                                        ↓
-                         Deterministic Normalize + Merge ─┐
-                                                          │
-                         Audio Track → Whisper Transcript ┤
-                                                                             ↓
-                                                                      Merger → Canonical JSON
-                                                                             ↓
-                                                                      Dragon B (Caption Gen)
-                                                                             ↓
-                                                                      Caption Validator (retry loop)
-                                                                             ↓
-                                                                     results.json
+tasks.json
+    ↓
+Downloader → FFmpeg → Scene Detection → Representative Frames
+                                           ↓
+                            Phase A: single-frame VLM facts
+                                           ↓
+                            Deterministic Normalize + Merge ┐
+                                                             ├→ Merger → Canonical JSON
+Audio Track → Whisper Transcript ───────────────────────────┘
+                                                             ↓
+                            Phase B: styled caption generation
+                                                             ↓
+                            Caption Validator (retry loop)
+                                                             ↓
+results.json
 ```
 
-- **Dragon A (Vision)**: **kimi-k2p6** receives selected representative frames in one request and returns a separate constrained tagged-facts block for each frame. Python matches blocks by frame ID, then deterministically parses, normalizes, and merges them into the existing structured JSON schema (subjects, actions, objects, OCR, camera). Logs include the parsed observation for each frame.
+- **Phase A (Vision)**: **kimi-k2p6** receives the selected representative frames in one request and returns a constrained facts block for each frame. Python matches each block by frame ID, then parses, normalizes, and merges the observations into a structured schema for subjects, actions, objects, OCR, camera, and environment.
 - **Whisper**: Audio transcription via `faster-whisper`
 - **Merger**: Combines visual observations and audio transcript into a unified canonical JSON
-- **Dragon B (Text)**: **deepseek-v4-pro** generates styled captions (Trí Long, Lão Quân, Gemma Trí Tech, Du Rong) from the canonical JSON. Styles run in parallel by default. Each style can optionally route to a dedicated fine-tuned LoRA model via the `LORA_MODELS` env var, with automatic fallback to the base text model.
+- **Phase B (Text)**: **deepseek-v4-pro** turns the canonical JSON into four dragon-voiced captions: Trí Long, Lão Quân, Gemma Trí Tech, and Du Rong. Styles run in parallel by default, and each style can optionally route to a dedicated LoRA model through `LORA_MODELS` with fallback to the base text model.
 - **Validation**: Each caption is scored across 5 weighted dimensions (accuracy 35%, style_fit 25%, specificity 20%, hallucination_control 15%, completeness 5%) by an LLM judge; captions below threshold trigger revision with specific feedback while Phase B retry time remains. The judge prompt distinguishes unsupported literal facts from grounded style metaphors. If the retry budget is exhausted after a validation failure, the last usable generated commentary is kept; if no usable commentary exists, the system falls back to a grounded local caption.
 - **Web UI Quick Chat**: The local web UI samples Modal-generated intro/waiting lines per dragon. Each selected dragon speaks one intro at job start, then the chat switches to non-repeating markdown canned responses plus Modal waiting lines with speaker cooldowns to keep one dragon from dominating.
 - **Timeout and retry budget**: The Docker batch path counts `/input/tasks.json` video tasks up front. Phase B reserves 30 seconds for shutdown/output, then splits the remaining time-to-target across video tasks. Dragons for a single video share that task-level budget because they run in parallel.
@@ -192,13 +175,14 @@ Create a `.env` file in the project root with your `FIREWORKS_API_KEY` to power 
 
 ## LoRA Fine-Tuning Pipeline
 
-Each dragon style can use a dedicated fine-tuned LoRA adapter trained on Qwen3-1.7B via Fireworks SFT API:
+Each dragon style can route to a dedicated Qwen3-1.7B LoRA adapter trained through the Fireworks SFT API. These adapters are optional; the batch path can fall back to the base text model whenever `USE_LORA=false` or a style-specific adapter is unavailable.
 
 | Style | LoRA Model ID |
 |---|---|
 | `formal` | `accounts/oak42000-.../models/ft-z5npxv9s-l12gp` |
 | `sarcastic` | `accounts/oak42000-.../models/ft-hrbnfpjn-sts6p` |
 | `humorous_tech` | `accounts/oak42000-.../models/ft-nt5fc352-ol5kf` |
+| `humorous_non_tech` | `accounts/oak42000-.../models/ft-du-rong-base-2k-v4-run001` |
 
 **Dataset generation pipeline** (`lora-ft/`):
 1. `generate_prompts.py` — 6,200 prompt variants across 6 categories
@@ -241,10 +225,10 @@ app/              # Core pipeline components
 ├── extractor.py  # FFmpeg frame/audio extraction
 ├── scenes.py     # Scene detection
 ├── sampler.py    # Adaptive frame sampling
-├── vision.py     # Dragon A — VLM analysis
+├── vision.py     # Phase A — VLM analysis
 ├── whisper.py    # Audio transcription
 ├── merger.py     # Merge vision + audio
-├── caption.py    # Dragon B — style-specific caption gen
+├── caption.py    # Phase B — style-specific caption gen
 ├── validator.py  # Caption quality validation
 ├── prompts.py    # LLM prompt templates
 ├── styles.py     # Dragon persona loader
