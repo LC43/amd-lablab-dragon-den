@@ -21,6 +21,7 @@ deploy/*.tar.gz
 node_modules/
 .DS_Store
 Thumbs.db
+*.mp4
 
 # LoRA fine-tuning generated data
 lora-ft/data/
