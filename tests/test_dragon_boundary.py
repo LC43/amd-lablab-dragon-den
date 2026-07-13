@@ -128,14 +128,18 @@ END_FRAME_ANALYSIS"""
 
     @patch("openai.OpenAI")
     def test_analyze_frames_uses_new_reviewed_cache(self, mock_openai):
-        # Seed cache with reviewed data
+        # Seed cache with reviewed data that includes frame_observations
         cache_key = self.vision._cache_key(self.frames)
         self.cache.set_json(cache_key, {
             "reviewed": True,
             "result": {
                 "subjects": [{"name": "dog"}],
                 "ocr_text": ["cached-text"],
-            }
+            },
+            "frame_observations": [
+                {"frame": "frame_0.jpg", "frame_id": "frame_0", "observation": {"subjects": [{"name": "dog"}], "objects": [], "events": [], "environment": {"setting": "", "indoor": None, "weather": None, "lighting": "unknown"}, "ocr_text": ["cached-text"], "actions": [], "camera": {"movement": "unknown", "angle": "unknown"}}},
+                {"frame": "frame_1.jpg", "frame_id": "frame_1", "observation": {"subjects": [{"name": "dog"}], "objects": [], "events": [], "environment": {"setting": "", "indoor": None, "weather": None, "lighting": "unknown"}, "ocr_text": ["cached-text"], "actions": [], "camera": {"movement": "unknown", "angle": "unknown"}}},
+            ],
         })
 
         client_instance = mock_openai.return_value
@@ -148,8 +152,8 @@ END_FRAME_ANALYSIS"""
         completions_mock.create.assert_not_called()
 
     @patch("openai.OpenAI")
-    def test_analyze_frames_handles_old_raw_cache(self, mock_openai):
-        # Seed cache with old format (no "reviewed" wrapping)
+    def test_analyze_frames_invalidates_old_raw_cache(self, mock_openai):
+        # Seed cache with old format (no "reviewed" wrapping, no frame_observations)
         cache_key = self.vision._cache_key(self.frames)
         old_data = {
             "subjects": [{"name": "bird"}],
@@ -160,16 +164,49 @@ END_FRAME_ANALYSIS"""
         client_instance = mock_openai.return_value
         completions_mock = client_instance.chat.completions
 
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = """BEGIN_FRAME_ANALYSIS
+FRAME: frame_0
+SUBJECTS: bird|1|blue
+ACTIONS: bird|flying|none
+SETTING: sky
+INDOOR: false
+WEATHER: clear
+LIGHTING: bright
+OBJECTS: cloud|2
+OCR_TEXT: fresh-text
+EVENTS: bird flying in sky
+CAMERA_MOVEMENT: panning
+CAMERA_ANGLE: low-angle
+END_FRAME_ANALYSIS
+BEGIN_FRAME_ANALYSIS
+FRAME: frame_1
+SUBJECTS: bird|1|blue
+ACTIONS: bird|flying|none
+SETTING: sky
+INDOOR: false
+WEATHER: clear
+LIGHTING: bright
+OBJECTS: cloud|1
+OCR_TEXT: fresh-text
+EVENTS: bird flying in sky
+CAMERA_MOVEMENT: panning
+CAMERA_ANGLE: low-angle
+END_FRAME_ANALYSIS"""
+        completions_mock.create.return_value = mock_response
+
         result = self.vision.analyze_frames(self.frames)
 
-        self.assertEqual(result["ocr_text"], ["old-raw-text"])
-        completions_mock.create.assert_not_called()
+        self.assertEqual(result["ocr_text"], ["fresh-text"])
+        self.assertEqual(completions_mock.create.call_count, 1)
 
-        # Check cache is updated to new reviewed format
+        # Check cache is stored with frame_observations
         cached_data = self.cache.get_json(cache_key)
         self.assertIsNotNone(cached_data)
         self.assertTrue(cached_data.get("reviewed"))
-        self.assertEqual(cached_data.get("result")["ocr_text"], ["old-raw-text"])
+        self.assertIn("frame_observations", cached_data)
+        self.assertEqual(len(cached_data["frame_observations"]), 2)
 
     def test_parse_frame_analysis_ignores_preamble_and_normalizes_schema(self):
         raw = """

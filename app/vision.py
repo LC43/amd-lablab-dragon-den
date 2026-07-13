@@ -53,19 +53,22 @@ class DragonAVision:
             cached = self.cache.get_json(cache_key)
             if cached is not None:
                 if isinstance(cached, dict) and cached.get("reviewed") is True:
-                    logger.info("Using cached deterministic vision result for %d frames", len(frames))
                     if "frame_observations" in cached:
+                        logger.info("Using cached vision result for %d frames", len(frames))
                         self._log_frame_observations(cached["frame_observations"], source="cache")
                         return {
                             "canonical": cached["result"],
                             "frame_observations": cached["frame_observations"],
                         }
-                    return {"canonical": cached["result"], "frame_observations": []}
+                    logger.info(
+                        "Stale cached vision result for %d frames (missing frame_observations); re-running",
+                        len(frames),
+                    )
                 else:
-                    logger.info("Found cached legacy vision result for %d frames", len(frames))
-                    if isinstance(cached, dict) and "subjects" in cached:
-                        self.cache.set_json(cache_key, {"reviewed": True, "result": cached})
-                        return {"canonical": cached, "frame_observations": []}
+                    logger.info(
+                        "Stale cached legacy vision result for %d frames; re-running",
+                        len(frames),
+                    )
 
         frame_results = self._analyze_frame_batch(frames)
         reviewed_result = self._merge_frame_results(frame_results)
