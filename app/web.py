@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import random
+import re
 import time
 import uuid
 from collections import defaultdict, deque
@@ -12,7 +13,7 @@ from pathlib import Path
 from threading import Event, Lock
 from typing import Any, Protocol
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, HttpUrl
@@ -199,6 +200,20 @@ def fallback_quick_chat_reply(style: StyleDefinition) -> str:
     else:
         response = "Acknowledged. I will continue observing while processing proceeds."
     return sanitize_quick_chat_reply(response) or "I will continue observing."
+
+
+def normalize_quick_chat_copy_text(text: str) -> str:
+    cleaned = sanitize_quick_chat_reply(text, max_words=500, max_chars=2000)
+    cleaned = cleaned.strip().strip('"\'')
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    cleaned = cleaned.rstrip(".,!?;:")
+    return cleaned.casefold()
+
+
+def quick_chat_reply_copies_source(reply_text: str, source_text: str) -> bool:
+    reply_normalized = normalize_quick_chat_copy_text(reply_text)
+    source_normalized = normalize_quick_chat_copy_text(source_text)
+    return bool(reply_normalized and source_normalized and reply_normalized == source_normalized)
 
 
 def dedupe_frame_reactions(reactions: list[Any]) -> list[Any]:
@@ -577,7 +592,7 @@ def create_app(
     @web_app.post("/api/dragons/quick-chat/reply", response_model=QuickChatReplyResponse)
     def create_dragon_quick_chat_reply(
         request: QuickChatReplyRequest,
-    ) -> QuickChatReplyResponse:
+    ) -> QuickChatReplyResponse | Response:
         source_style = get_style_by_key(request.source_style)
         reply_style = get_style_by_key(request.reply_style)
         if source_style is None:
@@ -605,6 +620,9 @@ def create_app(
         except Exception as exc:
             logger.warning("Quick-chat reply generation failed: %s", exc)
             text = fallback_quick_chat_reply(reply_style)
+
+        if quick_chat_reply_copies_source(text, source_text):
+            return Response(status_code=204)
 
         return QuickChatReplyResponse(
             style=reply_style.key,
