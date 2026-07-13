@@ -1,5 +1,6 @@
 ARG PYTHON_VERSION=3.11
 ARG DEBIAN_RELEASE=bookworm
+ARG FIREWORKS_BASE_URL="https://goodomens.studio/fireworks-a8f4d21c-proxy/inference/v1"
 
 # ---------------------------------------------------------------------------
 # Stage 1 — build virtual environment
@@ -24,6 +25,8 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 # ---------------------------------------------------------------------------
 FROM python:${PYTHON_VERSION}-slim-${DEBIAN_RELEASE}
 
+ARG FIREWORKS_BASE_URL
+
 LABEL org.opencontainers.image.title="Dragon Commentary" \
       org.opencontainers.image.description="AI-powered video commentary generation" \
       org.opencontainers.image.source="https://github.com/oak42000/dragon-commentary" \
@@ -40,7 +43,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     OUTPUT_PATH=/output/results.json \
     CACHE_DIR=/cache \
     WORK_DIR=/work \
-    PORT=5173
+    PORT=5173 \
+    FIREWORKS_BASE_URL=${FIREWORKS_BASE_URL}
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
@@ -72,4 +76,3 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:${PORT}/health')" 2>/dev/null || exit 1
 
 ENTRYPOINT ["/docker-entrypoint.sh"]
-CMD ["--help"]

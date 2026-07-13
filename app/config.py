@@ -115,6 +115,8 @@ class Config:
             "FIREWORKS_BASE_URL",
             "https://api.fireworks.ai/inference/v1",
         )
+        if not fireworks_key and not fireworks_base_url.startswith("https://api.fireworks.ai/"):
+            fireworks_key = "unused"
         fireworks_model = os.environ.get("FIREWORKS_MODEL")
         fireworks_text_model = os.environ.get("FIREWORKS_TEXT_MODEL") or fireworks_model
         fireworks_vision_model = os.environ.get("FIREWORKS_VISION_MODEL") or fireworks_model
@@ -171,4 +173,11 @@ class Config:
             if isinstance(val, Path):
                 val = str(val)
             d[f] = val
+        return d
+
+    def to_log_dict(self) -> dict:
+        d = self.to_dict()
+        for key in ("llm_api_key", "vision_api_key", "validation_api_key"):
+            if d.get(key):
+                d[key] = "<redacted>"
         return d
