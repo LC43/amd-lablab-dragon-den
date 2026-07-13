@@ -940,7 +940,7 @@ section.has-light-background, section.has-light-background h1, section.has-light
               <img src="assets/dragons/sarcastic/profile/7-profile.png" alt="Lão Quân">
               <h4>L&atilde;o Qu&acirc;n</h4>
               <p><em>&ldquo;I left my cave for this.&rdquo;</em></p>
-              <p>Ancient dragon, permanently unimpressed. Has seen it all before.</p>
+              <p>Ancient dragoness, permanently unimpressed. Has seen it all before.</p>
             </div>
             <div class="dragon-card">
               <span class="style-tag tech">Humorous Tech</span>
@@ -1080,7 +1080,7 @@ section.has-light-background, section.has-light-background h1, section.has-light
                 &#x1F504; <strong>Per-dragon LoRA routing at inference</strong> &mdash; Each style used use its own fine-tuned adapter; auto-fallback to base text model. But the analysis of the messages were subpar.
               </div>
                <div style="margin-top:6px;background:rgba(243,179,61,0.06);border:1px solid red;border-radius:8px;padding:6px 12px;font-size:0.6rem;text-align:center; color: #ff6b6b;">
-                &#x1F504; <strong style="color: #ff6b6b;">With such a small dataset and number of epochs</strong> This has been postponed.
+                &#x1F504; <strong style="color: #ff6b6b;">Due to this small dataset and number of epochs</strong> this has been postponed.
               </div>
             </div>
           </div>
@@ -1093,16 +1093,16 @@ section.has-light-background, section.has-light-background h1, section.has-light
 
         </section>
 
-        <!-- ==================== SLIDE 7: ARCHITECTURE ==================== -->
+        <!-- ==================== SLIDE 7: PHASE A ARCHITECTURE ==================== -->
         <section>
-          <h2>Pipeline Architecture</h2>
-          <p style="font-size:0.7rem;margin-bottom:0.2rem;color:var(--muted);">End-to-end flow from video URL to four styled captions</p>
+          <h2>Pipeline Architecture: Phase A</h2>
+          <p style="font-size:0.7rem;margin-bottom:0.2rem;color:var(--muted);">Video URL to grounded canonical observations</p>
           <div style="background:rgba(243,179,61,0.06);border:1px solid var(--dragon-gold);border-radius:6px;padding:3px 10px;font-size:0.6rem;text-align:center;margin-bottom:0.3rem;display:inline-block;align-self:center;">
             &#x23F1; Hard 10-minute timeout per task &mdash; fail-fast with partial results
           </div>
           <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:8px;padding:16px 12px;">
             <div class="arch-flow">
-              <span class="box">tasks.json</span>
+              <span class="box">Video URL</span>
               <span class="arrow">&rarr;</span>
               <span class="box">Downloader</span>
               <span class="arrow">&rarr;</span>
@@ -1126,25 +1126,18 @@ section.has-light-background, section.has-light-background h1, section.has-light
             <div class="arch-flow" style="margin-top:6px;">
               <span class="arrow">&darr;</span>
               <span class="box green">Merger<br><small>Canonical JSON</small></span>
-              <span class="arrow">&darr;</span>
-              <span class="box highlight">Pipeline Phase B<br><small>deepseek-v4-pro &mdash; 4&times; Style Caption Gen</small></span>
-              <span class="arrow">&darr;</span>
-              <span class="box">Validator<br><small>Quality Critic Loop</small></span>
-              <span class="arrow">&rarr;</span>
-              <span class="box">results.json</span>
             </div>
           </div>
           <div class="cols" style="margin-top:8px;gap:10px;font-size:0.65rem;">
             <div>
               <h4>Phase A &mdash; kimi-k2p6 (Vision)</h4>
               <p>Analyzes one representative frame per call and returns constrained tagged facts: subjects, actions, objects, OCR, camera movement, and scene details. Python deterministically normalizes and merges those facts into canonical JSON.</p>
-              <p style="margin-top:4px;"><strong>Boundary Checks:</strong> Single-frame no-bleed analysis + deterministic schema construction + cross-batch OCR hallucination filter.</p>
+              <p style="margin-top:4px;"><strong>Boundary Checks:</strong> Single-frame no-bleed analysis, deterministic schema construction, and cross-batch OCR hallucination filtering.</p>
             </div>
             <div>
-              <h4>Phase B &mdash; deepseek-v4-pro (Text)</h4>
-              <p>Transforms canonical observations into four styled captions. Each dragon persona is loaded from rich profile data with personality traits, canned responses, Modal quick-chat pools, and animation sprites.</p>
-              <p style="margin-top:4px;"><strong>Validation:</strong> 5-dimension weighted rubric plus non-formal object/OCR topic coverage. Low scores or duplicate covered topics trigger regeneration with specific feedback.</p>
-              <p style="margin-top:4px;"><strong>LoRA Routing:</strong> Each style routes to a fine-tuned Qwen3-1.7B LoRA adapter via <code style="font-size:0.55rem;">LORA_MODELS</code> env var, with automatic fallback.</p>
+              <h4>Canonical Output</h4>
+              <p>The merged JSON becomes the only factual substrate for commentary. Phase B receives structured observations instead of free-form vision reasoning, keeping later dragon lines grounded in visible evidence.</p>
+              <p style="margin-top:4px;"><strong>Inputs carried forward:</strong> objects, OCR, actions, subjects, scene timing, camera notes, and transcript context.</p>
             </div>
           </div>
           <div style="margin-top:6px;background:rgba(243,179,61,0.06);border:1px solid var(--dragon-gold);border-radius:8px;padding:6px 12px;font-size:0.6rem;text-align:center;">
@@ -1152,7 +1145,45 @@ section.has-light-background, section.has-light-background h1, section.has-light
           </div>
         </section>
 
-        <!-- ==================== SLIDE 8: KEY FEATURES ==================== -->
+        <!-- ==================== SLIDE 8: PHASE B ARCHITECTURE ==================== -->
+        <section>
+          <h2>Pipeline Architecture: Phase B</h2>
+          <p style="font-size:0.7rem;margin-bottom:0.2rem;color:var(--muted);">Canonical observations to validated dragon commentary</p>
+          <div style="background:rgba(126,213,111,0.08);border:1px solid var(--dragon-green);border-radius:8px;padding:8px 14px;margin-bottom:8px;font-size:0.72rem;text-align:center;">
+            <strong style="color:var(--dragon-green);">Default recommended option:</strong>
+            Avoid repeated topics so non-formal dragons choose different visible objects or OCR details when accurate alternatives exist.
+          </div>
+          <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:8px;padding:16px 12px;">
+            <div class="arch-flow">
+              <span class="box green">Canonical JSON</span>
+              <span class="arrow">&rarr;</span>
+              <span class="box highlight">deepseek-v4-pro<br><small>4&times; Style Caption Gen</small></span>
+              <span class="arrow">&rarr;</span>
+              <span class="box">Dragon Personas<br><small>Profiles + assets</small></span>
+              <span class="arrow">&rarr;</span>
+              <span class="box">Validator<br><small>Quality Critic Loop</small></span>
+              <span class="arrow">&rarr;</span>
+              <span class="box">results.json</span>
+            </div>
+          </div>
+          <div class="cols" style="margin-top:8px;gap:10px;font-size:0.65rem;">
+            <div>
+              <h4>Styled Caption Generation</h4>
+              <p>Transforms canonical observations into four styled captions. Each dragon persona is loaded from rich profile data with personality traits, canned responses, Modal quick-chat pools, and animation sprites.</p>
+              <p style="margin-top:4px;"><strong>LoRA Routing:</strong> Each style can route to a fine-tuned Qwen3-1.7B LoRA adapter via <code style="font-size:0.55rem;">LORA_MODELS</code> env var, with automatic fallback.</p>
+            </div>
+            <div>
+              <h4>Avoid Repeated Topics</h4>
+              <p><strong>Default Phase B choice:</strong> keep the <em>Avoid repeated topics</em> option on for livelier multi-dragon output. Approved non-formal captions share covered object/OCR topics, so later dragons avoid repeating the same visible detail.</p>
+              <p style="margin-top:4px;"><strong>Validation:</strong> 5-dimension weighted rubric plus topic coverage. Low scores or duplicate covered topics trigger regeneration with specific feedback.</p>
+            </div>
+          </div>
+          <div style="margin-top:6px;background:rgba(243,179,61,0.06);border:1px solid var(--dragon-gold);border-radius:8px;padding:6px 12px;font-size:0.6rem;text-align:center;">
+            &#x1F504; Formal captions stay factual; non-formal dragons are nudged toward fresher, non-duplicative angles.
+          </div>
+        </section>
+
+        <!-- ==================== SLIDE 9: KEY FEATURES ==================== -->
         <section>
           <h2>Key Technical Features</h2>
           <div class="feature-grid">
@@ -1189,7 +1220,7 @@ section.has-light-background, section.has-light-background h1, section.has-light
           </div>
         </section>
 
-        <!-- ==================== SLIDE 9: WEB UI ==================== -->
+        <!-- ==================== SLIDE 10: WEB UI ==================== -->
         <section>
           <h2>Web UI &amp; Dragon Overlay</h2>
           <div class="cols">
@@ -1234,7 +1265,88 @@ section.has-light-background, section.has-light-background h1, section.has-light
           </div>
         </section>
 
-        <!-- ==================== SLIDE 10: HALLUCINATION GUARD ==================== -->
+        <!-- ==================== SLIDE 11: BANTER SCREENSHOT ==================== -->
+        <section>
+          <h2>Web UI — Dragon Banter During Waiting</h2>
+          <div style="display:flex;flex-direction:column;align-items:center;gap:10px;">
+            <img src="assets/screenshots/screenshot1.png" alt="Dragon banter during waiting"
+                 style="width:100%;max-width:880px;border-radius:10px;border:2px solid var(--border);
+                        box-shadow:0 8px 32px rgba(0,0,0,0.6);">
+            <p style="font-size:0.75rem;color:var(--muted);max-width:800px;">
+              While the pipeline is running, the four dragons keep the audience entertained
+              with Modal-generated quick-chat banter, idle animations, and periodic random
+              reactions. Each line is sampled from a non-repeating pool so the conversation
+              stays fresh.
+            </p>
+          </div>
+        </section>
+
+        <!-- ==================== SLIDE 12: PLAYBACK SCREENSHOT ==================== -->
+        <section>
+          <h2>Web UI — Live Commentary During Playback</h2>
+          <div style="display:flex;flex-direction:column;align-items:center;gap:10px;">
+            <img src="assets/screenshots/screenshot2.png" alt="Live commentary during playback"
+                 style="width:100%;max-width:880px;border-radius:10px;border:2px solid var(--border);
+                        box-shadow:0 8px 32px rgba(0,0,0,0.6);">
+            <p style="font-size:0.75rem;color:var(--muted);max-width:800px;">
+              Once the video is playing, approved commentary and timed frame reactions sync
+              to the video. Dragon speech bubbles appear and disappear at the right moments,
+              and the right-side livestream chat logs every timed comment in sequence.
+            </p>
+          </div>
+        </section>
+
+        <!-- ==================== SLIDE 13: WHAT'S NEW ==================== -->
+        <section>
+          <h2>What&rsquo;s New &amp; Cool</h2>
+          <p style="font-size:0.7rem;margin-bottom:0.4rem;color:var(--muted);">
+            All the fresh dragon-fire added since the initial build
+          </p>
+          <div class="feature-grid" style="grid-template-columns:repeat(2,1fr);">
+            <div class="feature-card">
+              <div class="icon">&#x25B6;&#xFE0F;</div>
+              <h4>Play Notice Overlay</h4>
+              <p>After all commentary is approved, a pulsing golden notice appears over the video: &ldquo;The dragons have approved their commentary! Press play ▶ to watch it come alive — timed comments and all!&rdquo; Disappears the moment you hit play.</p>
+            </div>
+            <div class="feature-card">
+              <div class="icon">&#x23F1;&#xFE0F;</div>
+              <h4>Timed Comments Tab</h4>
+              <p>Every per-frame reaction is timestamped and rendered in a dedicated tab, sorted by time. Each comment shows the dragon avatar, style tag, frame ID, and exact video timestamp — so you can see exactly when each dragon spoke.</p>
+            </div>
+            <div class="feature-card">
+              <div class="icon">&#x1F5E8;&#xFE0F;</div>
+              <h4>Live Dragon Bubbles</h4>
+              <p>Approved captions stream into left-side dragon speech bubbles as they&rsquo;re validated — no waiting for the whole job. Each pop-in triggers a sprite animation so you can see which dragon is talking.</p>
+            </div>
+            <div class="feature-card">
+              <div class="icon">&#x1F4AC;</div>
+              <h4>Livestream Chat Sync</h4>
+              <p>Frame reactions appear in a right-side chat panel during video playback, synced to <code>currentTime</code>. Deduplication ensures each reaction plays only once per watch.</p>
+            </div>
+            <div class="feature-card">
+              <div class="icon">&#x1F3AD;</div>
+              <h4>Dragon Animations</h4>
+              <p>Sprite-based idle, talking, and reaction loops with configurable cooldowns. Each dragon has 3–5 animation sets with 4–6 frames, loaded dynamically from profile assets.</p>
+            </div>
+            <div class="feature-card">
+              <div class="icon">&#x1F5BC;&#xFE0F;</div>
+              <h4>Frame Viewer + Analysis Facts</h4>
+              <p>Extracted vision frames in a lightbox gallery, plus the full canonical JSON from the vision pipeline. Both tabs enable as soon as data arrives — no refresh needed.</p>
+            </div>
+            <div class="feature-card">
+              <div class="icon">&#x1F504;</div>
+              <h4>Non-Repeating Banter</h4>
+              <p>Used chat lines are removed from page-local pools; repeat speakers cool down after two consecutive turns. Dragons feel fresh every time you run a job.</p>
+            </div>
+            <div class="feature-card">
+              <div class="icon">&#x1F6A8;</div>
+              <h4>Hallucination Guard</h4>
+              <p>Per-frame vision with deterministic JSON merge, cross-batch OCR consensus filter, and a validation critic loop that scores every caption across 5 dimensions before approval.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== SLIDE 14: HALLUCINATION GUARD ==================== -->
         <section>
           <h2>Hallucination Guard System</h2>
           <div class="cols">
@@ -1269,7 +1381,7 @@ section.has-light-background, section.has-light-background h1, section.has-light
           </div>
         </section>
 
-        <!-- ==================== SLIDE 11: TECH STACK ==================== -->
+        <!-- ==================== SLIDE 15: TECH STACK ==================== -->
         <section>
           <h2>Tech Stack &amp; Deployment</h2>
           <div class="cols">
@@ -1304,7 +1416,7 @@ docker run --rm -v $(pwd)/input:/input -v $(pwd)/output:/output \
           </code></pre>
         </section>
 
-        <!-- ==================== SLIDE 12: SUMMARY ==================== -->
+        <!-- ==================== SLIDE 16: SUMMARY ==================== -->
         <section>
           <h2>Summary</h2>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:0.6rem;">
@@ -1338,7 +1450,7 @@ docker run --rm -v $(pwd)/input:/input -v $(pwd)/output:/output \
           </blockquote>
         </section>
 
-        <!-- ==================== SLIDE 13: THANK YOU ==================== -->
+        <!-- ==================== SLIDE 17: THANK YOU ==================== -->
         <section>
           <div class="icon-row">&#x1F409; &#x1F409; &#x1F409; &#x1F409;</div>
           <h1>Thank You</h1>
