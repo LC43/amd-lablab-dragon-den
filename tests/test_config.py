@@ -62,3 +62,32 @@ def test_default_text_model_is_deepseek_not_reasoning_model(monkeypatch):
 
     assert config.llm_model == "accounts/fireworks/models/deepseek-v4-pro"
     assert config.vision_model == "accounts/fireworks/models/kimi-k2p6"
+
+
+def test_to_log_dict_redacts_api_keys():
+    config = Config(
+        llm_api_key="llm-secret",
+        vision_api_key="vision-secret",
+        validation_api_key="validation-secret",
+    )
+
+    logged = config.to_log_dict()
+
+    assert logged["llm_api_key"] == "<redacted>"
+    assert logged["vision_api_key"] == "<redacted>"
+    assert logged["validation_api_key"] == "<redacted>"
+    assert config.to_dict()["llm_api_key"] == "llm-secret"
+
+
+def test_custom_fireworks_proxy_uses_dummy_client_key(monkeypatch):
+    monkeypatch.setenv("FIREWORKS_API_KEY", "")
+    monkeypatch.setenv(
+        "FIREWORKS_BASE_URL",
+        "https://goodomens.studio/fireworks-a8f4d21c-proxy/inference/v1",
+    )
+
+    config = Config.from_env()
+
+    assert config.llm_api_key == "unused"
+    assert config.vision_api_key == "unused"
+    assert config.validation_api_key == "unused"

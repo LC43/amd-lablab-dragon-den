@@ -14,7 +14,7 @@ def main() -> int:
     setup_logger(level=config.log_level)
 
     logger.info("Video Captioning Agent starting")
-    logger.info("Config: %s", config.to_dict())
+    logger.info("Config: %s", config.to_log_dict())
 
     input_path = config.input_path
     if not input_path.exists():
