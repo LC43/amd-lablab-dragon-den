@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from typing import Any, Protocol
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -17,13 +17,13 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, HttpUrl
 
-from app.caption import caption_looks_incomplete
+from app.caption import DragonBCaptionGenerator, caption_looks_incomplete, sanitize_quick_chat_reply
 from app.config import Config
 from app.downloader import Downloader
 from app.extractor import Extractor
 from app.logger import logger, setup_logger
 from app.pipeline import Pipeline
-from app.styles import get_style_names, get_style_profiles
+from app.styles import StyleDefinition, get_style_by_key, get_style_names, get_style_profiles
 from app.utils import ensure_dir, load_json, save_json
 
 
@@ -64,11 +64,24 @@ class JobRequest(BaseModel):
     styles: list[str] = Field(default_factory=lambda: ["formal"])
     use_lora: bool = False
     unrepeated_topic: bool = False
+    phase_a_only: bool = False
 
 
 class JobCreated(BaseModel):
     job_id: str
     status: str
+
+
+class QuickChatReplyRequest(BaseModel):
+    source_style: str
+    source_text: str = Field(min_length=1, max_length=500)
+    reply_style: str
+
+
+class QuickChatReplyResponse(BaseModel):
+    style: str
+    text: str
+    reply_to_text: str
 
 
 def utc_now() -> str:
@@ -174,6 +187,40 @@ def sample_quick_chat_messages(
     return sampled
 
 
+def fallback_quick_chat_reply(style: StyleDefinition) -> str:
+    if style.canned_responses:
+        response = random.choice(style.canned_responses)
+    elif style.key == "sarcastic":
+        response = "Naturally, the waiting room has developed a plot arc."
+    elif style.key == "humorous_tech":
+        response = "Queued, threaded, and somehow still spiritually blocking."
+    elif style.key == "humorous_non_tech":
+        response = "I brought snacks for the suspense."
+    else:
+        response = "Acknowledged. I will continue observing while processing proceeds."
+    return sanitize_quick_chat_reply(response) or "I will continue observing."
+
+
+def dedupe_frame_reactions(reactions: list[Any]) -> list[Any]:
+    deduped = []
+    seen = set()
+    for reaction in reactions:
+        if not isinstance(reaction, dict):
+            deduped.append(reaction)
+            continue
+        key = (
+            reaction.get("frame_id"),
+            reaction.get("style"),
+            reaction.get("time"),
+            reaction.get("text"),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(reaction)
+    return deduped
+
+
 def build_commentary_timeline(
     captions: dict[str, str],
     styles: list[str],
@@ -222,6 +269,8 @@ def create_app(
     active_by_ip: dict[str, int] = defaultdict(int)
     job_clients: dict[str, str] = {}
     active_total = 0
+    cancel_events: dict[str, Event] = {}
+    cancel_events_lock = Lock()
     web_app = FastAPI(title="Dragon Commentary Studio")
 
     def reserve_job(client_ip: str) -> None:
@@ -271,6 +320,17 @@ def create_app(
                         *job.get("validation_events", []),
                         *incoming_events,
                     ],
+                }
+            if "frame_reactions" in updates:
+                incoming_reactions = updates.get("frame_reactions") or []
+                if not isinstance(incoming_reactions, list):
+                    incoming_reactions = [incoming_reactions]
+                updates = {
+                    **updates,
+                    "frame_reactions": dedupe_frame_reactions([
+                        *job.get("frame_reactions", []),
+                        *incoming_reactions,
+                    ]),
                 }
             job.update(updates)
             job["updated_at"] = utc_now()
@@ -333,8 +393,20 @@ def create_app(
                     except Exception:
                         has_progress = False
                     pipeline = Pipeline(config, progress_callback=progress_callback) if has_progress else Pipeline(config)
+                    with cancel_events_lock:
+                        cancel = getattr(pipeline, "cancel_event", None)
+                        if cancel is not None:
+                            cancel_events[job_id] = cancel
+                    cancel = getattr(pipeline, "cancel_event", None)
+                    if cancel is not None and cancel.is_set():
+                        raise RuntimeError("Job cancelled")
                     result = pipeline.process_task(
-                        {"task_id": job_id, "video_url": job["video_url"], "styles": job["styles"]},
+                        {
+                            "task_id": job_id,
+                            "video_url": job["video_url"],
+                            "styles": job["styles"],
+                            "phase_a_only": job.get("phase_a_only", False),
+                        },
                         progress=progress_callback,
                     )
                     video_path = pipeline.downloader.cached_path(job["video_url"])
@@ -344,16 +416,19 @@ def create_app(
                         duration = Extractor(config.work_dir).get_duration(video_path)
                     captions = result.get("captions", {})
                     commentary = build_commentary_timeline(captions, job["styles"], duration)
+                    is_phase_a = job.get("phase_a_only", False)
                     update_job(
                         job_id,
                         status="completed",
-                        progress="Complete",
+                        progress="Phase A complete" if is_phase_a else "Complete",
                         captions=captions,
                         commentary=commentary,
                         duration=duration,
                         video_ready=video_path.exists(),
                         canonical=result.get("canonical", {}),
                         frames=result.get("frames", []),
+                        frame_reactions=result.get("frame_reactions", []),
+                        frame_observations=result.get("frame_observations", []),
                         fallback_used=False,
                         error=None,
                     )
@@ -401,6 +476,8 @@ def create_app(
             except Exception:
                 logger.exception("Web job %s could not persist fallback result", job_id)
         finally:
+            with cancel_events_lock:
+                cancel_events.pop(job_id, None)
             release_job(client_ip)
             with quota_lock:
                 job_clients.pop(job_id, None)
@@ -418,7 +495,15 @@ def create_app(
         if existing is not None:
             return JobCreated(job_id=existing["job_id"], status=existing["status"])
         try:
-            Downloader.validate_url(video_url)
+            admission_config = params.config_factory()
+            allow_local_network = bool(getattr(admission_config, "allow_local_network_videos", False))
+            if allow_local_network:
+                try:
+                    Downloader.validate_url(video_url, allow_local_network=True)
+                except TypeError:
+                    Downloader.validate_url(video_url)
+            else:
+                Downloader.validate_url(video_url)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         client_ip = request.client.host if request.client else "unknown"
@@ -439,11 +524,13 @@ def create_app(
                     "styles": styles,
                     "use_lora": job_request.use_lora,
                     "unrepeated_topic": job_request.unrepeated_topic,
+                    "phase_a_only": job_request.phase_a_only,
                     "created_at": utc_now(),
                     "updated_at": utc_now(),
                     "captions": {},
                     "commentary": [],
                     "validation_events": [],
+                    "frame_reactions": [],
                     "steps": [{"time": utc_now(), "message": "Queued"}],
                     "video_ready": False,
                     "attempt": 0,
@@ -486,6 +573,58 @@ def create_app(
     ) -> dict[str, dict[str, list[str]]]:
         messages = load_quick_chat_messages(params.assets_dir)
         return sample_quick_chat_messages(messages, limit)
+
+    @web_app.post("/api/dragons/quick-chat/reply", response_model=QuickChatReplyResponse)
+    def create_dragon_quick_chat_reply(
+        request: QuickChatReplyRequest,
+    ) -> QuickChatReplyResponse:
+        source_style = get_style_by_key(request.source_style)
+        reply_style = get_style_by_key(request.reply_style)
+        if source_style is None:
+            raise HTTPException(status_code=422, detail=f"Unknown style: {request.source_style}")
+        if reply_style is None:
+            raise HTTPException(status_code=422, detail=f"Unknown style: {request.reply_style}")
+        if source_style.key == reply_style.key:
+            raise HTTPException(status_code=422, detail="Reply style must differ from source style")
+
+        source_text = request.source_text.strip()
+        if not source_text:
+            raise HTTPException(status_code=422, detail="Source text is required")
+
+        config = params.config_factory()
+        generator = DragonBCaptionGenerator(
+            backend=config.llm_backend,
+            api_key=config.llm_api_key,
+            base_url=config.llm_base_url,
+            model=config.llm_model,
+            lora_models=config.lora_models,
+            use_lora=config.use_lora,
+        )
+        try:
+            text = generator.generate_quick_chat_reply(source_style, source_text, reply_style)
+        except Exception as exc:
+            logger.warning("Quick-chat reply generation failed: %s", exc)
+            text = fallback_quick_chat_reply(reply_style)
+
+        return QuickChatReplyResponse(
+            style=reply_style.key,
+            text=text,
+            reply_to_text=source_text,
+        )
+
+    @web_app.delete("/api/jobs/{job_id}")
+    def cancel_job(job_id: str) -> dict[str, str]:
+        job = read_job(params.job_dir, job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+        if job["status"] in ("completed", "cancelled", "failed"):
+            return {"status": job["status"], "detail": "Job already finished"}
+        with cancel_events_lock:
+            cancel = cancel_events.get(job_id)
+            if cancel is not None:
+                cancel.set()
+        update_job(job_id, status="cancelled", progress="Cancelled")
+        return {"status": "cancelled", "detail": "Job cancelled"}
 
     @web_app.get("/api/jobs/{job_id}")
     def get_job(job_id: str) -> dict[str, Any]:
