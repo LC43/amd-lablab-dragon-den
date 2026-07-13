@@ -211,7 +211,7 @@ pytest tests/ -v
 | Style | Dragon | Tone |
 |---|---|---|
 | `formal` | Trí Long | Professional, objective, factual data analyst |
-| `sarcastic` | Lão Quân | Dry, ironic, lightly mocking ancient dragon |
+| `sarcastic` | Lão Quân | Dry, ironic, lightly mocking ancient dragoness |
 | `humorous_tech` | Gemma Trí Tech | Funny, tech/programming references, dragoness engineer |
 | `humorous_non_tech` | Du Rong | Funny, everyday humour, young dragon with fake ancient wisdom |
 
