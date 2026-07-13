@@ -219,7 +219,7 @@ END_FRAME_ANALYSIS"""
 
         result = self.vision.analyze_frames([Path("frame_000099.jpg")])
 
-        self.assertEqual(completions_mock.create.call_count, 2)
+        self.assertEqual(completions_mock.create.call_count, 4)
         self.assertEqual(result["subjects"], [])
         self.assertEqual(result["ocr_text"], [])
         self.assertEqual(result["environment"]["lighting"], "unknown")
