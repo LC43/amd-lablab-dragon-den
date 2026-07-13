@@ -230,20 +230,6 @@ button:disabled {
   opacity: 0.72;
 }
 
-.phase-a-button {
-  background: transparent;
-  color: var(--muted);
-  border: 1px solid var(--border);
-  font-weight: 600;
-  font-size: 0.78rem;
-  padding: 0 12px;
-  min-height: 36px;
-  margin-left: 6px;
-}
-.phase-a-button:hover:not(:disabled) {
-  color: var(--accent);
-  border-color: var(--accent);
-}
 
 .status-line {
   grid-column: 1 / -1;
@@ -440,6 +426,7 @@ button:disabled {
   box-shadow: 0 18px 40px rgba(0, 0, 0, 0.38);
   backdrop-filter: blur(10px);
   animation: chatIn 0.2s ease-out;
+  pointer-events: all;
 }
 
 .chat-message img {

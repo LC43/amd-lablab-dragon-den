@@ -1,7 +1,6 @@
 const form = document.querySelector("#job-form");
 const statusLine = document.querySelector("#status-line");
 const submitButton = document.querySelector("#submit-button");
-const phaseAButton = document.querySelector("#phase-a-button");
 const video = document.querySelector("#video-player");
 const emptyState = document.querySelector("#empty-state");
 const dragonStack = document.querySelector("#dragon-stack");
@@ -42,6 +41,7 @@ let lastQuickChatStyle = "";
 let latestQuickChatMessage = null;
 let quickChatReplyInFlight = false;
 let consecutiveQuickChatCount = 0;
+let messagesSinceLastReply = 0;
 let shownValidationEventCount = 0;
 let playedFrameReactionIds = new Set();
 const dragonIdleTimers = new Map();
@@ -232,7 +232,6 @@ async function loadDragonProfiles() {
     renderDragonOptions(profiles);
     await loadDragonQuickChat();
     submitButton.disabled = false;
-    phaseAButton.disabled = false;
   } catch (error) {
     setStatus(error.message);
   }
@@ -244,7 +243,6 @@ function setStatus(message) {
 
 function setLoading(isLoading) {
   submitButton.disabled = isLoading;
-  phaseAButton.disabled = isLoading;
   submitButton.textContent = isLoading ? "... Running" : "Run commentary";
 }
 
@@ -263,8 +261,7 @@ submitButton.addEventListener("click", async () => {
   if (!currentJobId || isCancelling) return;
   isCancelling = true;
   submitButton.textContent = "x Stopping...";
-submitButton.disabled = true;
-phaseAButton.disabled = true;
+  submitButton.disabled = true;
   try {
     await fetch(`${BASE_URL}/api/jobs/${currentJobId}`, { method: "DELETE" });
   } catch (_) { /* ignore */ }
@@ -324,6 +321,7 @@ function resetQuickChatScheduling() {
   latestQuickChatMessage = null;
   quickChatReplyInFlight = false;
   consecutiveQuickChatCount = 0;
+  messagesSinceLastReply = 0;
   dragonCooldowns.clear();
 }
 
@@ -368,7 +366,7 @@ function scheduleDragonIntroductions(styles) {
       if (!waitingForJob) return;
       if (!selectedStyles().includes(style)) return;
       animateDragon(style);
-      appendIdleChatMessage(style, text);
+      appendIdleChatMessage(style, text, index < 4);
     }, index * QUICK_CHAT_INTRO_STAGGER_MS);
   });
 
@@ -400,15 +398,48 @@ function setPreviewVideo(src) {
   emptyState.classList.toggle("is-hidden", Boolean(src));
 }
 
-function appendIdleChatMessage(style, text) {
+function hidePlayNotice() {
+  emptyState.classList.add("is-hidden");
+  emptyState.classList.remove("play-notice");
+  emptyState.removeAttribute("role");
+  emptyState.removeAttribute("tabindex");
+}
+
+function showPlayNotice() {
+  emptyState.innerHTML = "🐉 The dragons have approved their commentary! Press play ▶ to watch it come alive \u2014 timed comments and all!";
+  emptyState.classList.remove("is-hidden");
+  emptyState.classList.add("play-notice");
+  emptyState.setAttribute("role", "button");
+  emptyState.setAttribute("tabindex", "0");
+}
+
+async function startNoticePlayback() {
+  if (!emptyState.classList.contains("play-notice")) return;
+
+  hidePlayNotice();
+
+  try {
+    await video.play();
+  } catch (error) {
+    showPlayNotice();
+    setStatus("Press play in the video controls to start playback.");
+  }
+}
+
+function appendIdleChatMessage(style, text, skipReply = false) {
   livestreamChat.append(buildChatMessage({ style, text }));
   livestreamChat.scrollTop = livestreamChat.scrollHeight;
   latestQuickChatMessage = { style, text };
-  maybeRequestQuickChatReply(latestQuickChatMessage);
+  messagesSinceLastReply++;
+  if (!skipReply) {
+    maybeRequestQuickChatReply(latestQuickChatMessage);
+  }
 }
 
 async function maybeRequestQuickChatReply(source) {
   if (!waitingForJob || quickChatReplyInFlight || !source || !source.text) return;
+  const replyGap = 6 + Math.floor(Math.random() * 5);
+  if (messagesSinceLastReply < replyGap) return;
   const styles = selectedStyles();
   if (styles.length < 2 || !styles.includes(source.style)) return;
   if (Math.random() >= QUICK_CHAT_REPLY_PROBABILITY) return;
@@ -444,6 +475,7 @@ async function maybeRequestQuickChatReply(source) {
     // Idle replies are optional; keep the waiting chat moving if the API is unavailable.
   } finally {
     quickChatReplyInFlight = false;
+    messagesSinceLastReply = 0;
   }
 }
 
@@ -960,7 +992,7 @@ function syncChat() {
     );
     activePlaybackReactions.forEach(appendPlaybackFrameReaction);
   }
-  
+
   wrappers.forEach((wrapper) => {
     const style = wrapper.dataset.style;
     const activeLine = commentary.find(
@@ -1040,16 +1072,9 @@ async function pollJob(jobId) {
 
     if (job.playback_url) {
       video.src = `${job.playback_url}?t=${Date.now()}`;
-      emptyState.innerHTML = "🐉 The dragons have approved their commentary! Press play ▶ to watch it come alive \u2014 timed comments and all!";
-      emptyState.classList.remove("is-hidden");
-      emptyState.classList.add("play-notice");
+      showPlayNotice();
       setStatus("Complete. Press play to hear from the dragons.");
     }
-
-    video.addEventListener("play", () => {
-      emptyState.classList.add("is-hidden");
-      emptyState.classList.remove("play-notice");
-    }, { once: true });
 
     // Use frame reactions during playback when available; otherwise show final captions.
     const captions = job.captions || {};
@@ -1094,60 +1119,6 @@ function scheduleJobPoll(jobId) {
   }, POLL_INTERVAL_MS);
 }
 
-phaseAButton.addEventListener("click", async () => {
-  const styles = selectedStyles();
-  if (!styles.length) {
-    setStatus("Select at least one style.");
-    return;
-  }
-  clearInterval(pollTimer);
-  clearWaitingDragons();
-  stopReactionLoop();
-  commentary = [];
-  frameReactions = [];
-  approvedCaptionText = {};
-  clearedChatAfterApprovals = false;
-  shownValidationEventCount = 0;
-  playedFrameReactionIds = new Set();
-  renderDragonStack(styles);
-  renderCaptions({});
-  renderSteps([]);
-  livestreamChat.hidden = true;
-  livestreamChat.innerHTML = "";
-  activeChatId = "";
-  waitingForJob = true;
-  startWaitingDragons(styles);
-  setLoading(true);
-  setStatus("Phase A — submitting video...");
-  tabFrames.disabled = true;
-  tabAnalysis.disabled = true;
-  tabTimedComments.disabled = true;
-  tabCommentary.click();
-  framesGrid.innerHTML = "";
-  timedCommentsList.innerHTML = "";
-  analysisJson.textContent = "";
-  try {
-    const requestId = crypto.randomUUID
-      ? crypto.randomUUID()
-      : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    const created = await createJobWithRetry({
-      request_id: requestId,
-      video_url: form.video_url.value,
-      styles,
-      phase_a_only: true,
-    });
-    currentJobId = created.job_id;
-    setStatus(`phase-a queued: ${created.job_id}`);
-    const terminal = await pollJob(created.job_id);
-    if (!terminal) scheduleJobPoll(created.job_id);
-  } catch (error) {
-    waitingForJob = false;
-    currentJobId = null;
-    clearWaitingDragons();
-    setLoading(false);
-    setStatus(error.message);
-  }
-});
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -1166,6 +1137,7 @@ form.addEventListener("submit", async (event) => {
   clearedChatAfterApprovals = false;
   shownValidationEventCount = 0;
   playedFrameReactionIds = new Set();
+  hidePlayNotice();
   setPreviewVideo(form.video_url.value);
   renderDragonStack(styles);
   renderCaptions({});
@@ -1223,9 +1195,18 @@ form.addEventListener("change", (event) => {
 
 loadDragonProfiles();
 
+emptyState.addEventListener("click", startNoticePlayback);
+emptyState.addEventListener("keydown", (event) => {
+  if (!emptyState.classList.contains("play-notice")) return;
+  if (event.key !== "Enter" && event.key !== " ") return;
+  event.preventDefault();
+  startNoticePlayback();
+});
+
 video.addEventListener("timeupdate", syncChat);
 video.addEventListener("seeked", () => {
   playedFrameReactionIds = new Set();
   syncChat();
 });
+video.addEventListener("play", hidePlayNotice);
 video.addEventListener("play", syncChat);
