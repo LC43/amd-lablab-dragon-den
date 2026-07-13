@@ -29,6 +29,26 @@ STYLE_CHECKLIST = {
     "humorous_non_tech": "Funny everyday humour with no technical jargon.",
 }
 
+EVIDENCE_FORMAT_LEAK_PATTERNS = (
+    "canonical video summary",
+    "canonical json",
+    "canonical facts",
+    "dataset",
+    "json",
+    "metadata",
+    "annotation",
+    "annotations",
+    "observation",
+    "observations",
+    "video frame",
+    "video frames",
+    "frame annotation",
+    "frame annotations",
+    "frames of",
+    "instance",
+    "instances",
+)
+
 
 JUDGE_USER_TEMPLATE = """Rate the reaction commentary against the canonical video facts and requested style.
 
@@ -66,9 +86,13 @@ Scoring guidance:
 - Higher scores require accurate captions, correct requested style, specific video details, no major hallucinations, and complete usable output.
 - Penalize sarcastic or humorous reactions that are funny but inaccurate.
 - Penalize formal reactions that sound casual, jokey, or speculative.
-- Penalize humorous_tech reactions that lack tech humor or invent technical details not grounded in the video.
+- For sarcastic and humorous styles, allow obvious analogy, metaphor, exaggeration, and persona jokes when they are anchored to real video details and not presented as literal new facts.
+- For humorous_tech, tech terms such as rendering bug, opacity, shader, alpha channel, compiling, server, cache, or API may be valid figurative jokes. Do not mark them as hallucinations unless the caption asserts them as literal visible facts or replaces the actual video content.
+- Penalize humorous_tech reactions that lack tech humor or invent literal technical devices, interfaces, visible text, events, or causes not grounded in the video.
 - Penalize humorous_non_tech reactions that use technical jargon.
 - If duplicate object/OCR topics are listed, mention that in `issue` and lower specificity unless the reaction clearly adds a new factual angle.
+- Penalize any reaction that refers to the evidence format instead of the video itself, including words like dataset, JSON, annotations, observations, frames, frame count, or instances.
+- Penalize any reaction that appears to convert repeated sampled-frame observations into simultaneous object counts, such as describing many identical copies when the facts only support one recurring subject.
 
 Return exactly this JSON shape:
 {{"style_fit":1,"accuracy":1,"specificity":1,"hallucination_control":1,"completeness":1,"weighted_score":1.0,"issue":"short reason if weighted_score or any important score is below 4, else empty string"}}
@@ -178,6 +202,12 @@ class CaptionValidator:
         from openai import OpenAI
 
         client = OpenAI(api_key=self.api_key, base_url=self.base_url)
+        logger.info(
+            "Pinging validation LLM backend=%s model=%s style=%s",
+            self.backend,
+            self.model,
+            style.key,
+        )
         user_prompt = JUDGE_USER_TEMPLATE.format(
             style_key=style.key,
             style_description=style.description,
@@ -233,17 +263,29 @@ class CaptionValidator:
         lowered = text.lower()
         if not text:
             return ValidationResult(1, 1, 1, "empty caption", hallucination_control=1, completeness=1, weighted_score=1.0)
+        if any(marker in lowered for marker in EVIDENCE_FORMAT_LEAK_PATTERNS):
+            return ValidationResult(1, 2, 2, "caption leaked prompt/evidence-format text", hallucination_control=1, completeness=2, weighted_score=1.55)
         if any(
             marker in lowered
             for marker in (
-                "canonical video summary",
-                "json",
                 "the user wants",
                 "caption:",
                 "style:",
             )
         ):
-            return ValidationResult(1, 2, 2, "caption leaked prompt/meta text", hallucination_control=1, completeness=2, weighted_score=1.55)
+            return ValidationResult(1, 2, 2, "caption leaked prompt/evidence-format text", hallucination_control=1, completeness=2, weighted_score=1.55)
+        if any(
+            marker in lowered
+            for marker in (
+                "identical kittens",
+                "identical cats",
+                "identical puppies",
+                "identical dogs",
+                "identical trees",
+                "perfectly stationary",
+            )
+        ):
+            return ValidationResult(2, 2, 2, "caption treated sampled-frame repetition as video content", hallucination_control=2, completeness=3, weighted_score=2.15)
 
         if len(text) <= 20:
             return ValidationResult(2, 3, 2, "caption is too short", hallucination_control=4, completeness=2, weighted_score=2.55)

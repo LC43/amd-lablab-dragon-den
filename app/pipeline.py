@@ -84,12 +84,26 @@ class Pipeline:
             lora_models=config.lora_models,
             use_lora=config.use_lora,
             unrepeated_topic=config.unrepeated_topic,
+            emit_validation_events=config.emit_validation_events,
+            caption_workers=config.max_workers,
+        )
+        logger.info(
+            "Pipeline models configured: vision=%s/%s caption=%s/%s validation=%s/%s whisper=%s",
+            config.vision_backend,
+            config.vision_model,
+            config.llm_backend,
+            config.llm_model,
+            config.validation_backend if config.validation_enabled else "disabled",
+            config.validation_model if config.validation_enabled else "",
+            config.whisper_model,
         )
 
     def process_task(
         self,
         task: dict,
         progress: Callable[..., None] | None = None,
+        total_task_count: int = 1,
+        batch_started_at: float | None = None,
     ) -> dict:
         video_url = task.get("video_url", task.get("url", ""))
         task_id = task.get("task_id", task.get("id", video_url[:40]))
@@ -117,6 +131,7 @@ class Pipeline:
             return cached
 
         start_time = time.time()
+        start_monotonic = time.monotonic()
         timeout = self.config.max_total_duration_sec
 
         def _run() -> dict:
@@ -156,7 +171,10 @@ class Pipeline:
             step(f"Selected {len(sampled_frames)} frame(s) for vision", updates={"frames": frame_urls})
 
             # Audio parsing is disabled for the competition path; run visual analysis only.
-            step(f"Running one vision batch for {len(sampled_frames)} frame(s)")
+            step(
+                f"Running one vision batch for {len(sampled_frames)} frame(s) "
+                f"with {self.config.vision_backend}/{self.config.vision_model}"
+            )
             with ThreadPoolExecutor(max_workers=1) as pool:
                 vision_future = pool.submit(self.vision.analyze_frames_detailed, sampled_frames)
                 detailed = vision_future.result()
@@ -171,7 +189,7 @@ class Pipeline:
 
             selected_styles = [style for style in (requested_styles or []) if style]
             frame_reactions: list[dict[str, Any]] = []
-            if selected_styles and frame_observations:
+            if self.config.enable_frame_reactions and selected_styles and frame_observations:
                 def react(item: dict[str, Any]) -> dict[str, Any]:
                     style = random.choice(selected_styles)
                     frame_id = item["frame_id"]
@@ -206,8 +224,22 @@ class Pipeline:
                 step("Phase A only — skipping caption generation")
                 captions = {}
             else:
-                step("Generating styled captions")
-                captions = self.caption_gen.generate_all(canonical, requested_styles, progress=step)
+                phase_b_started_at = batch_started_at if batch_started_at is not None else start_monotonic
+                elapsed = time.monotonic() - phase_b_started_at
+                task_count = max(1, int(total_task_count or 1))
+                phase_b_remaining = max(0.0, float(timeout) - elapsed - 30.0)
+                phase_b_budget = phase_b_remaining / task_count
+                phase_b_deadline = time.monotonic() + phase_b_budget
+                step(
+                    f"Generating styled captions with "
+                    f"{self.config.llm_backend}/{self.config.llm_model}"
+                )
+                captions = self.caption_gen.generate_all(
+                    canonical,
+                    requested_styles,
+                    progress=step,
+                    phase_b_deadline=phase_b_deadline,
+                )
                 step(f"Generated {len(captions)} caption(s)")
 
             result = {
@@ -254,6 +286,7 @@ class Pipeline:
             "validation_model": self.config.validation_model if self.config.validation_enabled else "",
             "max_vision_frames": self.config.max_vision_frames,
             "phase_a_only": task.get("phase_a_only", False),
+            "enable_frame_reactions": self.config.enable_frame_reactions,
         }
         import hashlib
 
@@ -262,9 +295,15 @@ class Pipeline:
 
     def run(self, tasks: list[dict]) -> list[dict]:
         results = []
+        total_task_count = max(1, len(tasks))
+        batch_started_at = time.monotonic()
         for task in tasks:
             try:
-                result = self.process_task(task)
+                result = self.process_task(
+                    task,
+                    total_task_count=total_task_count,
+                    batch_started_at=batch_started_at,
+                )
                 results.append(result)
             except Exception as e:
                 logger.error("Task failed: %s", e)

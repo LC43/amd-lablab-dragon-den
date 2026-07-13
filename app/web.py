@@ -391,6 +391,8 @@ def create_app(
                 try:
                     config.use_lora = job.get("use_lora", False)
                     config.unrepeated_topic = job.get("unrepeated_topic", False)
+                    config.enable_frame_reactions = True
+                    config.emit_validation_events = True
                     config.max_total_duration_sec = max(1, int(remaining))
                 except AttributeError:
                     pass

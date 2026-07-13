@@ -124,10 +124,14 @@ Rules:
 - Rewrite the given canonical video summary into a caption.
 - Adopt the personality, tone, traits, and signature style of {character_name}.
 - Base every sentence on the canonical JSON. Do not add made-up details.
+- Treat the canonical JSON as private internal evidence about the video, not as something the audience can see.
+- If the same subject appears across sampled frames, describe it once as the video subject; do not turn sampled-frame repetition into multiple simultaneous objects.
+- Do not mention numeric counts unless the video evidence clearly says that many objects are visible at the same time.
 - Keep the caption concise (1-3 sentences).
 - Output ONLY the final caption text.
 - Do not output JSON, markdown, quotes, labels, or a prefix like "Caption:".
-- Do not mention the canonical JSON, instructions, rules, the user, or your task. Do NOT explicitly name yourself in the caption (e.g. do not say "I, Trí Long," or similar).
+- Do not mention the canonical JSON, dataset, frames, frame count, annotations, observations, instructions, rules, the user, or your task.
+- Do NOT explicitly name yourself in the caption (e.g. do not say "I, Trí Long," or similar).
 - CRITICAL: Do NOT think out loud, write chain-of-thought, or write any introductory or conversational text. Start your response directly with the first word of the caption and output nothing else. Only output the caption text.
 - Write one sentence only about the subject. Wrap the sentence in <<<< and >>>>."""
 

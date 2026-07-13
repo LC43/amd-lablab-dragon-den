@@ -43,7 +43,7 @@ class Config:
     llm_backend: str = "fireworks"
     llm_api_key: Optional[str] = None
     llm_base_url: Optional[str] = None
-    llm_model: str = "accounts/fireworks/models/kimi-k2p6"
+    llm_model: str = "accounts/fireworks/models/deepseek-v4-pro"
 
     vision_backend: str = "fireworks"
     vision_api_key: Optional[str] = None
@@ -64,6 +64,8 @@ class Config:
     lora_models: dict[str, str] = field(default_factory=dict)
     use_lora: bool = False
     unrepeated_topic: bool = False
+    enable_frame_reactions: bool = False
+    emit_validation_events: bool = False
 
     max_workers: int = 4
     frame_reaction_workers: Optional[int] = None

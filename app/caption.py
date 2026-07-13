@@ -5,6 +5,8 @@ import os
 import random
 import re
 import inspect
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable, Optional
 
 from app.logger import logger
@@ -22,6 +24,72 @@ def _normalize_topic(text: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", text.lower())).strip()
 
 
+_PLACEHOLDER_VALUES = {
+    "",
+    "-",
+    "--",
+    "---",
+    ".",
+    "..",
+    "...",
+    "…",
+    "n/a",
+    "na",
+    "none",
+    "null",
+    "unknown",
+    "unspecified",
+    "not specified",
+}
+
+_CAPTION_EVIDENCE_LEAK_PATTERNS = (
+    r"\bcanonical\s+(?:video\s+)?(?:summary|json|facts?)\b",
+    r"\b(?:the\s+)?dataset\b",
+    r"\bjson\b",
+    r"\bmetadata\b",
+    r"\bannotation(?:s)?\b",
+    r"\bobservation(?:s)?\b",
+    r"\b(?:video\s+)?frames?\b",
+    r"\b(?:frame|frames)\s+of\b",
+    r"\b(?:instance|instances)\b",
+    r"\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d+)\s+(?:identical\s+)?(?:frames?|instances?)\b",
+    r"\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d+)\s+identical\s+\w+",
+)
+
+
+def _is_placeholder_text(value: str) -> bool:
+    cleaned = re.sub(r"\s+", " ", value).strip().lower()
+    if cleaned in _PLACEHOLDER_VALUES:
+        return True
+    return bool(re.fullmatch(r"[\W_]*\.{2,}[\W_]*", cleaned))
+
+
+def caption_leaks_evidence_format(caption: str) -> bool:
+    lowered = caption.lower()
+    return any(re.search(pattern, lowered) for pattern in _CAPTION_EVIDENCE_LEAK_PATTERNS)
+
+
+def _clean_canonical_facts(value: Any) -> Any:
+    if isinstance(value, str):
+        cleaned = re.sub(r"\s+", " ", value).strip()
+        return "" if _is_placeholder_text(cleaned) else cleaned
+    if isinstance(value, list):
+        cleaned_items = []
+        for item in value:
+            cleaned = _clean_canonical_facts(item)
+            if cleaned not in ("", None, [], {}):
+                cleaned_items.append(cleaned)
+        return cleaned_items
+    if isinstance(value, dict):
+        cleaned_dict = {}
+        for key, item in value.items():
+            cleaned = _clean_canonical_facts(item)
+            if cleaned not in ("", None, [], {}):
+                cleaned_dict[key] = cleaned
+        return cleaned_dict
+    return value
+
+
 def extract_object_ocr_topics(canonical: dict[str, Any]) -> list[str]:
     topics = []
     seen = set()
@@ -33,6 +101,8 @@ def extract_object_ocr_topics(canonical: dict[str, Any]) -> list[str]:
             value = item
         if isinstance(value, str):
             topic = value.strip()
+            if _is_placeholder_text(topic):
+                continue
             normalized = _normalize_topic(topic)
             if len(normalized) >= 3 and normalized not in seen:
                 seen.add(normalized)
@@ -41,6 +111,8 @@ def extract_object_ocr_topics(canonical: dict[str, Any]) -> list[str]:
     for item in canonical.get("ocr_text", []) or []:
         if isinstance(item, str):
             topic = item.strip()
+            if _is_placeholder_text(topic):
+                continue
             normalized = _normalize_topic(topic)
             if len(normalized) >= 3 and normalized not in seen:
                 seen.add(normalized)
@@ -66,6 +138,8 @@ def caption_mentions_topics(caption: str, topics: list[str]) -> list[str]:
 def caption_looks_incomplete(caption: str) -> bool:
     stripped = caption.strip()
     if not stripped:
+        return True
+    if caption_leaks_evidence_format(stripped):
         return True
     if not re.search(r"[A-Za-z0-9]", stripped):
         return True
@@ -271,6 +345,8 @@ class DragonBCaptionGenerator:
         lora_models: dict[str, str] = {},
         use_lora: bool = False,
         unrepeated_topic: bool = False,
+        emit_validation_events: bool = True,
+        caption_workers: int = 4,
     ):
         self.backend = backend
         self.api_key = api_key or self._api_key_from_env()
@@ -281,8 +357,11 @@ class DragonBCaptionGenerator:
         self.lora_models = lora_models if use_lora else {}
         self.use_lora = use_lora
         self.unrepeated_topic = unrepeated_topic
+        self.emit_validation_events = emit_validation_events
+        self.caption_workers = max(1, caption_workers)
         self._active_covered_topics: list[str] = []
         self._active_duplicate_topics: list[str] = []
+        self._last_caption_validation_status = "unvalidated"
 
     def _build_profile(self, style: StyleDefinition) -> str:
         lines = []
@@ -377,6 +456,7 @@ class DragonBCaptionGenerator:
         canonical: dict[str, Any],
         requested_styles: Optional[list[str]] = None,
         progress: Optional[Callable[..., None]] = None,
+        phase_b_deadline: float | None = None,
     ) -> dict[str, str]:
         styles = self._resolve_styles(requested_styles)
         reference_topics = extract_object_ocr_topics(canonical) if self.unrepeated_topic else []
@@ -416,6 +496,7 @@ class DragonBCaptionGenerator:
                 reference_topics=reference_topics,
                 covered_topics=covered_topics,
                 remember_topics=remember_topics,
+                phase_b_deadline=phase_b_deadline,
             )
             report_progress(
                 f"[{style.character_name or style.name}] Final commentary approved.",
@@ -423,7 +504,19 @@ class DragonBCaptionGenerator:
             )
             return style.key, caption
 
-        captions = dict(process_style(style) for style in styles)
+        if self.unrepeated_topic or len(styles) <= 1:
+            captions = dict(process_style(style) for style in styles)
+        else:
+            captions: dict[str, str] = {}
+            max_workers = min(self.caption_workers, len(styles))
+            logger.info("Generating %d caption style(s) in parallel with %d worker(s)", len(styles), max_workers)
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = {pool.submit(process_style, style): style for style in styles}
+                for future in as_completed(futures):
+                    key, caption = future.result()
+                    captions[key] = caption
+
+            captions = {style.key: captions[style.key] for style in styles if style.key in captions}
         logger.info("Generated %d caption styles", len(captions))
         return captions
 
@@ -499,6 +592,8 @@ class DragonBCaptionGenerator:
         judge: ValidationResult,
         status: str,
     ) -> None:
+        if not self.emit_validation_events:
+            return
         self._report_progress(
             progress,
             message,
@@ -517,6 +612,8 @@ class DragonBCaptionGenerator:
         commenter_style: StyleDefinition,
         comment: str,
     ) -> None:
+        if not self.emit_validation_events:
+            return
         commenter_dragon_name = commenter_style.character_name or commenter_style.name
         self._report_progress(
             progress,
@@ -558,21 +655,30 @@ class DragonBCaptionGenerator:
         reference_topics: Optional[list[str]] = None,
         covered_topics: Optional[list[str]] = None,
         remember_topics: Optional[Callable[[str], None]] = None,
+        phase_b_deadline: float | None = None,
     ) -> str:
         dragon_name = style.character_name or style.name
+        canonical = _clean_canonical_facts(canonical)
         reference_topics = reference_topics or (extract_object_ocr_topics(canonical) if self.unrepeated_topic else [])
         covered_topics = covered_topics or []
         is_non_formal = self.unrepeated_topic and style.key != "formal"
         self._active_covered_topics = list(covered_topics) if is_non_formal else []
         self._active_duplicate_topics = []
+        self._last_caption_validation_status = "unvalidated"
         if progress:
             progress(f"[{dragon_name}] Generating initial commentary response...")
 
-        caption = self._generate_valid_caption(canonical, style, progress=progress)
+        caption = self._generate_valid_caption(
+            canonical,
+            style,
+            progress=progress,
+            phase_b_deadline=phase_b_deadline,
+        )
 
         if self.validator is None:
             if progress:
                 progress(f"[{dragon_name}] Generated: \"{caption}\" (no validator configured)")
+            self._last_caption_validation_status = "unvalidated"
             if remember_topics:
                 remember_topics(caption)
             return caption
@@ -598,6 +704,7 @@ class DragonBCaptionGenerator:
         )
         passed = judge.passes(self.validator.min_score)
         if passed:
+            self._last_caption_validation_status = "passed"
             if progress:
                 self._emit_validation_result(
                     progress,
@@ -620,7 +727,7 @@ class DragonBCaptionGenerator:
                 judge,
                 "failed",
             )
-            if ALL_STYLES:
+            if self.emit_validation_events and ALL_STYLES:
                 commenter_style = random.choice(ALL_STYLES)
                 comment = self._generate_failure_comment(
                     failed_dragon_name=dragon_name,
@@ -640,6 +747,15 @@ class DragonBCaptionGenerator:
         revised = caption
         attempt = 0
         while attempt < self.revision_attempts:
+            if not self._has_phase_b_time(phase_b_deadline):
+                msg = f"[{dragon_name}] Phase B retry budget exhausted; using last generated commentary."
+                logger.warning(msg)
+                if progress:
+                    progress(msg)
+                self._last_caption_validation_status = "failed_budget_exhausted"
+                if remember_topics:
+                    remember_topics(revised)
+                return revised
             attempt += 1
             msg = f"[{dragon_name}] Revising caption (attempt {attempt}) due to: {judge.issue or 'low score'}"
             logger.info(msg)
@@ -654,13 +770,25 @@ class DragonBCaptionGenerator:
                 logger.warning(msg)
                 if progress:
                     progress(msg)
-                revised = self._generate_valid_caption(canonical, style, use_initial=False, progress=progress)
+                revised = self._generate_valid_caption(
+                    canonical,
+                    style,
+                    use_initial=False,
+                    progress=progress,
+                    phase_b_deadline=phase_b_deadline,
+                )
             if self._caption_looks_incomplete(revised):
                 msg = f"[{dragon_name}] Revision looked incomplete; requesting a fresh reaction"
                 logger.warning(msg)
                 if progress:
                     progress(msg)
-                revised = self._generate_valid_caption(canonical, style, use_initial=False, progress=progress)
+                revised = self._generate_valid_caption(
+                    canonical,
+                    style,
+                    use_initial=False,
+                    progress=progress,
+                    phase_b_deadline=phase_b_deadline,
+                )
 
             if progress:
                 progress(f"[{dragon_name}] Revised candidate: \"{revised}\"")
@@ -673,6 +801,7 @@ class DragonBCaptionGenerator:
             self._active_duplicate_topics = duplicate_topics
             judge = self._judge_caption(canonical, style, revised, covered_topics, duplicate_topics)
             if judge.passes(self.validator.min_score):
+                self._last_caption_validation_status = "passed"
                 if progress:
                     self._emit_validation_result(
                         progress,
@@ -702,7 +831,7 @@ class DragonBCaptionGenerator:
                     judge,
                     "failed",
                 )
-                if ALL_STYLES:
+                if self.emit_validation_events and ALL_STYLES:
                     commenter_style = random.choice(ALL_STYLES)
                     comment = self._generate_failure_comment(
                         failed_dragon_name=dragon_name,
@@ -720,10 +849,12 @@ class DragonBCaptionGenerator:
                         )
 
         if progress:
-            progress(f"[{dragon_name}] Exhausted revision attempts; returning last revision.")
+            progress(f"[{dragon_name}] Exhausted revision attempts; using grounded fallback commentary.")
+        fallback = self._fallback_caption(canonical, style)
+        self._last_caption_validation_status = "fallback"
         if remember_topics:
-            remember_topics(revised or caption)
-        return revised or caption
+            remember_topics(fallback)
+        return fallback
 
     def _judge_caption(
         self,
@@ -815,6 +946,7 @@ class DragonBCaptionGenerator:
         style: StyleDefinition,
         use_initial: bool = True,
         progress: Optional[Callable[..., None]] = None,
+        phase_b_deadline: float | None = None,
     ) -> str:
         dragon_name = style.character_name or style.name
         if use_initial:
@@ -835,6 +967,12 @@ class DragonBCaptionGenerator:
         max_retries = 10
         attempt = 0
         while attempt < max_retries:
+            if not self._has_phase_b_time(phase_b_deadline):
+                msg = f"[{dragon_name}] Phase B retry budget exhausted before retry attempt {attempt + 1}; using fallback caption."
+                logger.warning(msg)
+                if progress:
+                    progress(msg)
+                break
             attempt += 1
             try:
                 caption = self._generate_retry(canonical, style)
@@ -856,6 +994,10 @@ class DragonBCaptionGenerator:
         if progress:
             progress(msg)
         return self._fallback_caption(canonical, style)
+
+    @staticmethod
+    def _has_phase_b_time(phase_b_deadline: float | None) -> bool:
+        return phase_b_deadline is None or time.monotonic() < phase_b_deadline
 
     def _get_system_prompt(self, style: StyleDefinition) -> str:
         if style.character_name:
@@ -910,9 +1052,11 @@ class DragonBCaptionGenerator:
         system_prompt = self._get_system_prompt(style)
 
         user_prompt = (
-            "Canonical video summary:\n"
+            "Private internal video evidence. Use it only to understand what happens in the video; "
+            "do not mention the dataset, JSON, frames, annotations, observations, frame count, or instances in the caption.\n"
+            "If the same subject appears across sampled frames, describe it once; do not convert sampled repetition into multiple visible copies.\n"
             f"{json.dumps(canonical, indent=2, ensure_ascii=False)}\n\n"
-            f"Write a {style.name} caption based on this summary."
+            f"Write a {style.name} caption about the video itself."
         )
         topic_guidance = self._topic_guidance()
         if topic_guidance:
@@ -930,7 +1074,9 @@ class DragonBCaptionGenerator:
         user_prompt = (
             "The previous response was invalid, empty, too short, or failed validation.\n"
             "Write a replacement reaction for this same dragon/persona.\n"
-            "Use only these facts:\n"
+            "Use the following private internal video evidence only to understand the visible video content.\n"
+            "Do not mention the dataset, JSON, frames, annotations, observations, frame count, or instances.\n"
+            "If the same subject appears across sampled frames, describe it once; do not convert sampled repetition into multiple visible copies.\n"
             f"{json.dumps(canonical, ensure_ascii=False)}\n\n"
             "Return exactly one non-empty caption sentence in the required tone/style. "
             "Do not return JSON, markdown, labels, analysis, symbols only, or an empty message."
@@ -960,9 +1106,12 @@ class DragonBCaptionGenerator:
     ) -> str:
         system_prompt = self._get_system_prompt(style)
         user_prompt = (
-            "Revise the caption using only the canonical facts.\n"
+            "Revise the caption using only the private internal video evidence.\n"
+            "The caption must describe the video itself, not the evidence format.\n"
+            "Do not mention the dataset, JSON, frames, annotations, observations, frame count, or instances.\n"
+            "If the same subject appears across sampled frames, describe it once; do not convert sampled repetition into multiple visible copies.\n"
             f"Validation issue: {issue or 'low judge score'}\n\n"
-            f"Canonical video summary:\n{json.dumps(canonical, indent=2, ensure_ascii=False)}\n\n"
+            f"Private internal video evidence:\n{json.dumps(canonical, indent=2, ensure_ascii=False)}\n\n"
             f"Previous caption:\n{caption}\n\n"
             "Return only the improved caption text."
         )
@@ -1011,6 +1160,14 @@ class DragonBCaptionGenerator:
         temperature: float,
         max_tokens: int | None,
     ) -> str:
+        resolved_max_tokens = max_tokens or (4096 if self.backend == "fireworks" else 240)
+        logger.info(
+            "Pinging caption LLM backend=%s model=%s temperature=%.2f max_tokens=%s",
+            self.backend,
+            model,
+            temperature,
+            resolved_max_tokens,
+        )
         response = client.chat.completions.create(
             model=model,
             messages=[
@@ -1018,7 +1175,7 @@ class DragonBCaptionGenerator:
                 {"role": "user", "content": user},
             ],
             temperature=temperature,
-            max_tokens=max_tokens or (4096 if self.backend == "fireworks" else 240),
+            max_tokens=resolved_max_tokens,
         )
         choice = response.choices[0]
         content = choice.message.content
@@ -1037,6 +1194,7 @@ class DragonBCaptionGenerator:
         return caption_looks_incomplete(caption)
 
     def _fallback_caption(self, canonical: dict[str, Any], style: StyleDefinition) -> str:
+        canonical = _clean_canonical_facts(canonical)
         subjects = [s.get("name", "") for s in canonical.get("subjects", []) if s.get("name")]
         actions = [a.get("action", "") for a in canonical.get("actions", []) if a.get("action")]
         objects = [o.get("name", "") for o in canonical.get("objects", []) if o.get("name")]
@@ -1046,8 +1204,21 @@ class DragonBCaptionGenerator:
         useful_subjects = [
             subject for subject in subjects
             if subject.strip().lower() not in {"video", "the video", "scene", "unknown"}
+            and "unidentifiable" not in subject.strip().lower()
+            and "unidentified" not in subject.strip().lower()
         ]
-        action_text = actions[0].strip() if actions else "shows steady activity"
+        action_text = actions[0].strip() if actions else ""
+        if not useful_subjects and not objects and not action_text and setting == "the scene":
+            base = "The clip shows limited visible detail."
+            if style.key == "sarcastic":
+                return "The clip shows limited visible detail, which is bold for a visual medium."
+            if style.key == "humorous_tech":
+                return "The clip shows limited visible detail, like a bug report with no repro steps."
+            if style.key == "humorous_non_tech":
+                return "The clip shows limited visible detail, leaving the imagination to do overtime."
+            return base
+
+        action_text = action_text or "shows limited visible detail"
         if useful_subjects:
             subject_text = ", ".join(useful_subjects[:2])
             base = f"{subject_text.capitalize()} {action_text} in {setting}."
@@ -1085,6 +1256,11 @@ class DragonBCaptionGenerator:
 
         base = self.base_url or os.environ.get("OLLAMA_HOST", "http://localhost:11434")
         url = f"{base.rstrip('/')}/api/chat"
+        logger.info(
+            "Pinging caption LLM backend=ollama model=%s temperature=%.2f",
+            self.model,
+            temperature,
+        )
 
         payload = {
             "model": self.model,

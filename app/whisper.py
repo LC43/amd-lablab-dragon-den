@@ -45,6 +45,13 @@ class AudioTranscriber:
                 return cached
 
         self._lazy_load()
+        logger.info(
+            "Running Whisper transcription model=%s device=%s compute=%s audio=%s",
+            self.model_name,
+            self.device,
+            self.compute_type,
+            audio_path.name,
+        )
 
         segments, info = self._model.transcribe(
             str(audio_path),
