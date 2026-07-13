@@ -230,6 +230,21 @@ button:disabled {
   opacity: 0.72;
 }
 
+.phase-a-button {
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid var(--border);
+  font-weight: 600;
+  font-size: 0.78rem;
+  padding: 0 12px;
+  min-height: 36px;
+  margin-left: 6px;
+}
+.phase-a-button:hover:not(:disabled) {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
 .status-line {
   grid-column: 1 / -1;
   margin: 0;
@@ -294,6 +309,20 @@ button:disabled {
   display: none;
 }
 
+.empty-state.play-notice {
+  background: linear-gradient(135deg, rgba(180, 80, 20, 0.85), rgba(60, 30, 10, 0.92));
+  color: #f5e6c8;
+  font-size: 1.3rem;
+  font-weight: 700;
+  cursor: pointer;
+  animation: dragon-pulse 2s ease-in-out infinite;
+}
+
+@keyframes dragon-pulse {
+  0%, 100% { box-shadow: inset 0 0 40px rgba(255, 180, 50, 0.15); }
+  50% { box-shadow: inset 0 0 60px rgba(255, 180, 50, 0.35); }
+}
+
 .overlay-layer {
   pointer-events: none;
   position: absolute;
@@ -327,8 +356,8 @@ button:disabled {
   height: 100%;
   object-fit: contain;
   filter:
-    drop-shadow(0 0 8px color-mix(in srgb, var(--dragon-color), transparent 62%))
-    drop-shadow(0 10px 14px rgba(0, 0, 0, 0.45));
+    drop-shadow(0 0 8px color-mix(in srgb, hsl(205, 68.6%, 58.8%), #195d998f 62%))
+    drop-shadow(0 10px 14px rgba(167, 39, 39, 0.6));
 }
 
 .dragon-bubble {
@@ -627,12 +656,12 @@ button:disabled {
 }
 
 .frame-card {
-  position: relative;
+  display: flex;
+  flex-direction: column;
   border-radius: 8px;
   overflow: hidden;
   border: 1px solid var(--line);
   background: var(--panel-strong);
-  aspect-ratio: 16 / 9;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
   transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1), box-shadow 0.3s ease, border-color 0.3s ease;
   cursor: zoom-in;
@@ -646,24 +675,52 @@ button:disabled {
 
 .frame-card img {
   width: 100%;
-  height: 100%;
+  height: 180px;
   object-fit: cover;
   display: block;
+  flex-shrink: 0;
 }
 
-.frame-card span {
-  position: absolute;
-  bottom: 8px;
-  right: 8px;
-  background: rgba(16, 18, 20, 0.85);
-  backdrop-filter: blur(4px);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  color: var(--text);
-  padding: 3px 8px;
-  border-radius: 4px;
+.frame-info {
+  padding: 10px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.frame-label {
   font-size: 0.72rem;
   font-family: ui-monospace, monospace;
   font-weight: 600;
+  color: var(--text);
+  background: rgba(16, 18, 20, 0.7);
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 4px;
+  align-self: flex-start;
+}
+
+.frame-obs {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 0.78rem;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.obs-line {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.frame-reaction {
+  font-size: 0.82rem;
+  line-height: 1.35;
+  padding: 4px 0;
 }
 
 .empty-message {
@@ -672,6 +729,47 @@ button:disabled {
   text-align: center;
   padding: 40px 0;
   font-style: italic;
+}
+
+/* Timed Comments */
+.timed-comments-list {
+  display: grid;
+  gap: 10px;
+  padding: 8px 0;
+  animation: fadeIn 0.4s ease-out;
+}
+
+.timed-comment {
+  display: grid;
+  grid-template-columns: 74px minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--dragon-color);
+  border-radius: 8px;
+  background: var(--panel-strong);
+  padding: 12px;
+}
+
+.timed-comment-time {
+  color: var(--accent-strong);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.82rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.timed-comment-meta {
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+
+.timed-comment p {
+  margin: 0;
+  color: var(--text);
+  line-height: 1.35;
 }
 
 /* Analysis JSON View */

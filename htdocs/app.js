@@ -1,6 +1,7 @@
 const form = document.querySelector("#job-form");
 const statusLine = document.querySelector("#status-line");
 const submitButton = document.querySelector("#submit-button");
+const phaseAButton = document.querySelector("#phase-a-button");
 const video = document.querySelector("#video-player");
 const emptyState = document.querySelector("#empty-state");
 const dragonStack = document.querySelector("#dragon-stack");
@@ -12,28 +13,43 @@ const debugSteps = document.querySelector("#debug-steps");
 const framesGrid = document.querySelector("#frames-grid");
 const analysisJson = document.querySelector("#analysis-json");
 const tabCommentary = document.querySelector("#tab-commentary");
+const tabTimedComments = document.querySelector("#tab-timed-comments");
 const tabFrames = document.querySelector("#tab-frames");
 const tabAnalysis = document.querySelector("#tab-analysis");
+const timedCommentsList = document.querySelector("#timed-comments-list");
 const lightbox = document.querySelector("#lightbox");
 const lightboxImg = document.querySelector("#lightbox-img");
 
 let commentary = [];
+let frameReactions = [];
 let activeChatId = "";
 let pollTimer = null;
 let syncChatTimer = null;
+function escapeHtml(str) {
+  const div = document.createElement("div");
+  div.textContent = str;
+  return div.innerHTML;
+}
+
 let reactionLoopTimer = null;
 let dragonProfiles = {};
 let waitingForJob = false;
+let currentJobId = null;
+let isCancelling = false;
 let approvedCaptionText = {};
 let clearedChatAfterApprovals = false;
 let lastQuickChatStyle = "";
+let latestQuickChatMessage = null;
+let quickChatReplyInFlight = false;
 let consecutiveQuickChatCount = 0;
 let shownValidationEventCount = 0;
+let playedFrameReactionIds = new Set();
 const dragonIdleTimers = new Map();
 const dragonAnimationTimers = new Map();
 const dragonCooldowns = new Map();
 const QUICK_CHAT_INTRO_STAGGER_MS = 2800;
 const QUICK_CHAT_IDLE_START_DELAY_MS = 2200;
+const QUICK_CHAT_REPLY_PROBABILITY = 0.35;
 const API_TIMEOUT_MS = 30000;
 const SUBMIT_RETRY_DELAYS_MS = [0, 1000, 2000];
 const POLL_INTERVAL_MS = 1800;
@@ -216,6 +232,7 @@ async function loadDragonProfiles() {
     renderDragonOptions(profiles);
     await loadDragonQuickChat();
     submitButton.disabled = false;
+    phaseAButton.disabled = false;
   } catch (error) {
     setStatus(error.message);
   }
@@ -227,8 +244,39 @@ function setStatus(message) {
 
 function setLoading(isLoading) {
   submitButton.disabled = isLoading;
-  submitButton.textContent = isLoading ? "Processing..." : "Run commentary";
+  phaseAButton.disabled = isLoading;
+  submitButton.textContent = isLoading ? "... Running" : "Run commentary";
 }
+
+submitButton.addEventListener("mouseenter", () => {
+  if (submitButton.disabled && !isCancelling) {
+    submitButton.textContent = "x Stop Now";
+  }
+});
+submitButton.addEventListener("mouseleave", () => {
+  if (submitButton.disabled && !isCancelling) {
+    submitButton.textContent = "... Running";
+  }
+});
+submitButton.addEventListener("click", async () => {
+  if (!submitButton.disabled) return;
+  if (!currentJobId || isCancelling) return;
+  isCancelling = true;
+  submitButton.textContent = "x Stopping...";
+submitButton.disabled = true;
+phaseAButton.disabled = true;
+  try {
+    await fetch(`${BASE_URL}/api/jobs/${currentJobId}`, { method: "DELETE" });
+  } catch (_) { /* ignore */ }
+  waitingForJob = false;
+  clearWaitingDragons();
+  clearInterval(pollTimer);
+  pollTimer = null;
+  setStatus("Cancelled");
+  isCancelling = false;
+  currentJobId = null;
+  setLoading(false);
+});
 
 function randomDelay() {
   return 5000 + Math.floor(Math.random() * 4000);
@@ -273,6 +321,8 @@ function takeIntroMessage(style) {
 
 function resetQuickChatScheduling() {
   lastQuickChatStyle = "";
+  latestQuickChatMessage = null;
+  quickChatReplyInFlight = false;
   consecutiveQuickChatCount = 0;
   dragonCooldowns.clear();
 }
@@ -353,6 +403,48 @@ function setPreviewVideo(src) {
 function appendIdleChatMessage(style, text) {
   livestreamChat.append(buildChatMessage({ style, text }));
   livestreamChat.scrollTop = livestreamChat.scrollHeight;
+  latestQuickChatMessage = { style, text };
+  maybeRequestQuickChatReply(latestQuickChatMessage);
+}
+
+async function maybeRequestQuickChatReply(source) {
+  if (!waitingForJob || quickChatReplyInFlight || !source || !source.text) return;
+  const styles = selectedStyles();
+  if (styles.length < 2 || !styles.includes(source.style)) return;
+  if (Math.random() >= QUICK_CHAT_REPLY_PROBABILITY) return;
+
+  const candidates = styles.filter((style) => style !== source.style);
+  const replyStyle = randomItem(candidates);
+  if (!replyStyle) return;
+
+  quickChatReplyInFlight = true;
+  try {
+    const response = await fetchWithTimeout(BASE_URL + "/api/dragons/quick-chat/reply", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        source_style: source.style,
+        source_text: source.text,
+        reply_style: replyStyle,
+      }),
+    });
+    if (!response.ok) return;
+    if (response.status === 204) return;
+    const payload = await response.json();
+    if (latestQuickChatMessage !== source) return;
+    if (!waitingForJob || !selectedStyles().includes(payload.style)) return;
+    animateDragon(payload.style);
+    livestreamChat.append(buildChatMessage({
+      style: payload.style,
+      text: payload.text,
+      replyTo: payload.reply_to_text || source.text,
+    }));
+    livestreamChat.scrollTop = livestreamChat.scrollHeight;
+  } catch (error) {
+    // Idle replies are optional; keep the waiting chat moving if the API is unavailable.
+  } finally {
+    quickChatReplyInFlight = false;
+  }
 }
 
 function animateDragon(style) {
@@ -557,25 +649,69 @@ function renderSteps(steps) {
   debugSteps.scrollTop = debugSteps.scrollHeight;
 }
 
-function renderFrames(frames) {
+function renderFrames(frames, observations, reactions) {
   framesGrid.innerHTML = "";
   if (!frames || !frames.length) {
     framesGrid.innerHTML = '<p class="empty-message">No frames extracted for this run.</p>';
     return;
   }
 
+  const obsByFrameId = {};
+  (observations || []).forEach((o) => { obsByFrameId[o.frame_id] = o.observation; });
+
+  const reactionsByFrameId = {};
+  (reactions || []).forEach((r) => {
+    if (!reactionsByFrameId[r.frame_id]) reactionsByFrameId[r.frame_id] = [];
+    reactionsByFrameId[r.frame_id].push(r);
+  });
+
   frames.forEach((src) => {
+    const filename = src.split("/").pop();
+    const label = filename.split(".")[0];
+    const observation = obsByFrameId[label];
+    const frameReactions = reactionsByFrameId[label] || [];
+
     const card = document.createElement("div");
     card.className = "frame-card";
     card.role = "button";
     card.tabIndex = 0;
 
-    const filename = src.split("/").pop();
-    const label = filename.split(".")[0];
+    let obsHtml = "";
+    if (observation) {
+      const subjects = (observation.subjects || []).map((s) => s.name || s).join(", ");
+      const objects = (observation.objects || []).map((o) => o.name || o).join(", ");
+      const actions = (observation.actions || []).map((a) => {
+        if (typeof a === "string") return a;
+        return [a.subject, a.action, a.target].filter(Boolean).join(" ");
+      }).join("; ");
+      const env = observation.environment || {};
+      const setting = env.setting || "";
+      const lighting = env.lighting || "";
+      const place = [setting, lighting].filter(Boolean).join(", ");
+      obsHtml = `<div class="frame-obs">`;
+      if (subjects) obsHtml += `<span class="obs-line"><strong>Subjects:</strong> ${subjects}</span>`;
+      if (objects) obsHtml += `<span class="obs-line"><strong>Objects:</strong> ${objects}</span>`;
+      if (actions) obsHtml += `<span class="obs-line"><strong>Actions:</strong> ${actions}</span>`;
+      if (place) obsHtml += `<span class="obs-line"><strong>Scene:</strong> ${place}</span>`;
+      obsHtml += `</div>`;
+    }
+
+    let reactHtml = "";
+    frameReactions.forEach((r) => {
+      const dragon = dragonForStyle(r.style);
+      const color = dragon.color || "var(--accent)";
+      reactHtml += `<div class="frame-reaction" style="--dragon-color:${color}; border-left: 3px solid ${color}; padding-left: 8px; margin-top: 6px; font-size: 0.82rem;">`;
+      reactHtml += `<strong>${dragon.name || r.style}</strong> ${escapeHtml(r.text)}`;
+      reactHtml += `</div>`;
+    });
 
     card.innerHTML = `
       <img src="${src}" alt="Frame ${label}">
-      <span>Frame ${label}</span>
+      <div class="frame-info">
+        <span class="frame-label">Frame ${label}</span>
+        ${obsHtml}
+        ${reactHtml}
+      </div>
     `;
 
     const openHandler = () => showLightbox(src);
@@ -597,6 +733,44 @@ function renderAnalysis(canonical) {
     return;
   }
   analysisJson.textContent = JSON.stringify(canonical, null, 2);
+}
+
+function normalizeFrameReactions(events = []) {
+  return events
+    .filter((reaction) => Number.isFinite(Number(reaction.time)))
+    .map((reaction) => ({ ...reaction, time: Number(reaction.time) }))
+    .sort((left, right) => left.time - right.time);
+}
+
+function renderTimedComments(events = []) {
+  timedCommentsList.innerHTML = "";
+  const reactions = normalizeFrameReactions(events);
+  if (!reactions.length) {
+    timedCommentsList.innerHTML = '<p class="empty-message">No timed comments generated yet.</p>';
+    return;
+  }
+
+  reactions.forEach((reaction) => {
+    const dragon = dragonForStyle(reaction.style);
+    const item = document.createElement("article");
+    item.className = "timed-comment";
+    item.style.setProperty("--dragon-color", dragon.color);
+
+    const time = document.createElement("span");
+    time.className = "timed-comment-time";
+    time.textContent = formatFrameReactionText({ ...reaction, text: "" }).trim();
+
+    const body = document.createElement("div");
+    const meta = document.createElement("div");
+    meta.className = "timed-comment-meta";
+    meta.textContent = `${dragon.name} · ${reaction.frame_id || "frame"}`;
+    const text = document.createElement("p");
+    text.textContent = reaction.text || "";
+
+    body.append(meta, text);
+    item.append(time, body);
+    timedCommentsList.append(item);
+  });
 }
 
 function buildChatMessage(line) {
@@ -685,6 +859,45 @@ function renderValidationEvents(events = []) {
   shownValidationEventCount = events.length;
 }
 
+function formatFrameReactionText(event) {
+  const time = Number(event.time);
+  const text = event.text || "";
+  if (!Number.isFinite(time) || time < 0) return text;
+
+  const totalSeconds = Math.floor(time);
+  const minutes = String(Math.floor(totalSeconds / 60)).padStart(2, "0");
+  const seconds = String(totalSeconds % 60).padStart(2, "0");
+  return `[ ${minutes}:${seconds} ] ${text}`;
+}
+
+function appendFrameReaction(event) {
+  livestreamChat.hidden = false;
+  animateDragon(event.style);
+  const text = formatFrameReactionText(event);
+  livestreamChat.append(buildChatMessage({
+    style: event.style,
+    text,
+    variant: "frame-reaction",
+  }));
+  livestreamChat.scrollTop = livestreamChat.scrollHeight;
+}
+
+function frameReactionKey(event) {
+  return [
+    event.frame_id || "",
+    event.style || "",
+    Number(event.time).toFixed(2),
+    event.text || "",
+  ].join("|");
+}
+
+function appendPlaybackFrameReaction(event) {
+  const key = frameReactionKey(event);
+  if (playedFrameReactionIds.has(key)) return;
+  playedFrameReactionIds.add(key);
+  appendFrameReaction(event);
+}
+
 function stopReactionLoop() {
   if (reactionLoopTimer !== null) {
     clearTimeout(reactionLoopTimer);
@@ -741,6 +954,12 @@ function syncChat() {
 
   const now = video.currentTime || 0;
   const wrappers = [...dragonStack.querySelectorAll(".dragon-wrapper")];
+  if (!video.paused) {
+    const activePlaybackReactions = frameReactions.filter(
+      (item) => now >= item.time && now < item.time + 5
+    );
+    activePlaybackReactions.forEach(appendPlaybackFrameReaction);
+  }
   
   wrappers.forEach((wrapper) => {
     const style = wrapper.dataset.style;
@@ -774,11 +993,15 @@ async function pollJob(jobId) {
   setStatus(`${job.status}: ${job.progress || ""}`.trim());
   renderSteps(job.steps || []);
   renderValidationEvents(job.validation_events || []);
+  if (job.frame_reactions && job.frame_reactions.length) {
+    tabTimedComments.disabled = false;
+    renderTimedComments(job.frame_reactions);
+  }
 
   // Enable and render tabs as soon as their data is available
   if (job.frames && job.frames.length && tabFrames.disabled) {
     tabFrames.disabled = false;
-    renderFrames(job.frames);
+    renderFrames(job.frames, job.frame_observations, job.frame_reactions);
   }
   if (job.canonical && Object.keys(job.canonical).length && tabAnalysis.disabled) {
     tabAnalysis.disabled = false;
@@ -798,27 +1021,46 @@ async function pollJob(jobId) {
     clearInterval(pollTimer);
     pollTimer = null;
     waitingForJob = false;
+    currentJobId = null;
     clearWaitingDragons();
     setLoading(false);
     commentary = job.commentary || [];
+    playedFrameReactionIds = new Set();
+    frameReactions = normalizeFrameReactions(job.frame_reactions || []);
     renderDragonStack(job.styles || selectedStyles());
     renderCaptions(job.captions || {});
 
     // Enable tabs and render content
+    tabTimedComments.disabled = false;
     tabFrames.disabled = false;
     tabAnalysis.disabled = false;
-    renderFrames(job.frames);
+    renderTimedComments(job.frame_reactions || []);
+    renderFrames(job.frames, job.frame_observations, job.frame_reactions);
     renderAnalysis(job.canonical);
 
     if (job.playback_url) {
       video.src = `${job.playback_url}?t=${Date.now()}`;
-      emptyState.classList.add("is-hidden");
+      emptyState.innerHTML = "🐉 The dragons have approved their commentary! Press play ▶ to watch it come alive \u2014 timed comments and all!";
+      emptyState.classList.remove("is-hidden");
+      emptyState.classList.add("play-notice");
       setStatus("Complete. Press play to hear from the dragons.");
     }
 
-    // Stream the final captions as chat bubbles over the video
+    video.addEventListener("play", () => {
+      emptyState.classList.add("is-hidden");
+      emptyState.classList.remove("play-notice");
+    }, { once: true });
+
+    // Use frame reactions during playback when available; otherwise show final captions.
     const captions = job.captions || {};
-    if (Object.keys(captions).length) {
+    if (frameReactions.length) {
+      stopReactionLoop();
+      activeChatId = "";
+      hideAllDragonBubbles();
+      livestreamChat.innerHTML = "";
+      livestreamChat.hidden = true;
+      clearedChatAfterApprovals = true;
+    } else if (Object.keys(captions).length) {
       startReactionLoop(captions);
       livestreamChat.innerHTML = "";
       livestreamChat.hidden = true;
@@ -852,6 +1094,61 @@ function scheduleJobPoll(jobId) {
   }, POLL_INTERVAL_MS);
 }
 
+phaseAButton.addEventListener("click", async () => {
+  const styles = selectedStyles();
+  if (!styles.length) {
+    setStatus("Select at least one style.");
+    return;
+  }
+  clearInterval(pollTimer);
+  clearWaitingDragons();
+  stopReactionLoop();
+  commentary = [];
+  frameReactions = [];
+  approvedCaptionText = {};
+  clearedChatAfterApprovals = false;
+  shownValidationEventCount = 0;
+  playedFrameReactionIds = new Set();
+  renderDragonStack(styles);
+  renderCaptions({});
+  renderSteps([]);
+  livestreamChat.hidden = true;
+  livestreamChat.innerHTML = "";
+  activeChatId = "";
+  waitingForJob = true;
+  startWaitingDragons(styles);
+  setLoading(true);
+  setStatus("Phase A — submitting video...");
+  tabFrames.disabled = true;
+  tabAnalysis.disabled = true;
+  tabTimedComments.disabled = true;
+  tabCommentary.click();
+  framesGrid.innerHTML = "";
+  timedCommentsList.innerHTML = "";
+  analysisJson.textContent = "";
+  try {
+    const requestId = crypto.randomUUID
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const created = await createJobWithRetry({
+      request_id: requestId,
+      video_url: form.video_url.value,
+      styles,
+      phase_a_only: true,
+    });
+    currentJobId = created.job_id;
+    setStatus(`phase-a queued: ${created.job_id}`);
+    const terminal = await pollJob(created.job_id);
+    if (!terminal) scheduleJobPoll(created.job_id);
+  } catch (error) {
+    waitingForJob = false;
+    currentJobId = null;
+    clearWaitingDragons();
+    setLoading(false);
+    setStatus(error.message);
+  }
+});
+
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
   const styles = selectedStyles();
@@ -864,9 +1161,11 @@ form.addEventListener("submit", async (event) => {
   clearWaitingDragons();
   stopReactionLoop();
   commentary = [];
+  frameReactions = [];
   approvedCaptionText = {};
   clearedChatAfterApprovals = false;
   shownValidationEventCount = 0;
+  playedFrameReactionIds = new Set();
   setPreviewVideo(form.video_url.value);
   renderDragonStack(styles);
   renderCaptions({});
@@ -882,8 +1181,10 @@ form.addEventListener("submit", async (event) => {
   // Disable and reset tabs
   tabFrames.disabled = true;
   tabAnalysis.disabled = true;
+  tabTimedComments.disabled = true;
   tabCommentary.click();
   framesGrid.innerHTML = "";
+  timedCommentsList.innerHTML = "";
   analysisJson.textContent = "";
 
   try {
@@ -897,11 +1198,13 @@ form.addEventListener("submit", async (event) => {
       use_lora: Boolean(form.use_lora && !form.use_lora.disabled && form.use_lora.checked),
       unrepeated_topic: form.unrepeated_topic && form.unrepeated_topic.checked,
     });
+    currentJobId = created.job_id;
     setStatus(`queued: ${created.job_id}`);
     const terminal = await pollJob(created.job_id);
     if (!terminal) scheduleJobPoll(created.job_id);
   } catch (error) {
     waitingForJob = false;
+    currentJobId = null;
     clearWaitingDragons();
     setLoading(false);
     setStatus(error.message);
@@ -921,5 +1224,8 @@ form.addEventListener("change", (event) => {
 loadDragonProfiles();
 
 video.addEventListener("timeupdate", syncChat);
-video.addEventListener("seeked", syncChat);
+video.addEventListener("seeked", () => {
+  playedFrameReactionIds = new Set();
+  syncChat();
+});
 video.addEventListener("play", syncChat);

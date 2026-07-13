@@ -52,6 +52,7 @@
           </fieldset>
 
           <button id="submit-button" type="submit">Run commentary</button>
+          <button id="phase-a-button" type="button" class="phase-a-button">Phase A</button>
         </form>
 
         <p id="status-line" class="status-line">Ready for a video URL.</p>
@@ -61,6 +62,7 @@
       <div class="workspace-area">
         <div class="tabs" role="tablist">
           <button class="tab-button active" role="tab" aria-selected="true" aria-controls="commentary-tab" id="tab-commentary">Commentary Player</button>
+          <button class="tab-button" role="tab" aria-selected="false" aria-controls="timed-comments-tab" id="tab-timed-comments" disabled>Timed Comments</button>
           <button class="tab-button" role="tab" aria-selected="false" aria-controls="frames-tab" id="tab-frames" disabled>Frames</button>
           <button class="tab-button" role="tab" aria-selected="false" aria-controls="analysis-tab" id="tab-analysis" disabled>Analysis Facts</button>
         </div>
@@ -81,6 +83,10 @@
 
           <section id="frames-tab" class="tab-panel" aria-label="Extracted vision frames" hidden>
             <div id="frames-grid" class="frames-grid"></div>
+          </section>
+
+          <section id="timed-comments-tab" class="tab-panel" aria-label="Timed frame comments" hidden>
+            <div id="timed-comments-list" class="timed-comments-list"></div>
           </section>
 
           <section id="analysis-tab" class="tab-panel" aria-label="Canonical observation analysis" hidden>
