@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import unittest
+import threading
+import time
 
 from app.caption import (
     DragonBCaptionGenerator,
@@ -44,6 +46,20 @@ class FakeCaptionGenerator(DragonBCaptionGenerator):
         return "A cat sits in the garden like a tiny server monitor."
 
 
+class SlowParallelCaptionGenerator(FakeCaptionGenerator):
+    def __init__(self):
+        super().__init__(validator=None, revision_attempts=0)
+        self.started = threading.Barrier(2)
+        self.thread_ids: set[int] = set()
+
+    def _generate(self, canonical, style):
+        self.thread_ids.add(threading.get_ident())
+        if style.key in {"formal", "sarcastic"}:
+            self.started.wait(timeout=2)
+        time.sleep(0.02)
+        return f"{style.key} caption."
+
+
 class EmptyThenRetryCaptionGenerator(DragonBCaptionGenerator):
     def __init__(self):
         super().__init__(backend="fireworks", api_key="test", validator=None)
@@ -83,6 +99,17 @@ class IncompleteThenRetryCaptionGenerator(DragonBCaptionGenerator):
         return "A complete caption."
 
 
+class EvidenceLeakThenRetryCaptionGenerator(DragonBCaptionGenerator):
+    def __init__(self):
+        super().__init__(backend="fireworks", api_key="test", validator=None)
+
+    def _generate(self, canonical, style):
+        return "The dataset comprises twelve identical instances of a kitten beside a tree."
+
+    def _generate_retry(self, canonical, style):
+        return "A kitten rests beside a tree in a sunlit forest."
+
+
 class SymbolOnlyThenRetryCaptionGenerator(DragonBCaptionGenerator):
     def __init__(self):
         super().__init__(backend="fireworks", api_key="test", validator=None)
@@ -116,6 +143,22 @@ class InvalidRevisionThenReplacementCaptionGenerator(FakeCaptionGenerator):
 
     def _generate_retry(self, canonical, style):
         return "A replacement caption in the requested style."
+
+
+class AlwaysFailingRevisionCaptionGenerator(FakeCaptionGenerator):
+    def _revise(self, canonical, style, caption, issue):
+        self.revision_calls += 1
+        return "A revised caption that still misses the requested style."
+
+
+class DeadlineRecordingCaptionGenerator(SlowParallelCaptionGenerator):
+    def __init__(self):
+        super().__init__()
+        self.deadlines: list[float | None] = []
+
+    def _generate_with_validation(self, canonical, style, **kwargs):
+        self.deadlines.append(kwargs.get("phase_b_deadline"))
+        return super()._generate_with_validation(canonical, style, **kwargs)
 
 
 class CommentingFakeCaptionGenerator(FakeCaptionGenerator):
@@ -231,6 +274,36 @@ class ValidationLoopTests(unittest.TestCase):
 
         self.assertEqual(set(captions), {"formal", "sarcastic"})
 
+    def test_generates_caption_styles_in_parallel_without_topic_deduping(self):
+        generator = SlowParallelCaptionGenerator()
+
+        captions = generator.generate_all(
+            {},
+            requested_styles=["formal", "sarcastic", "humorous_tech"],
+        )
+
+        self.assertEqual(
+            set(captions),
+            {"formal", "sarcastic", "humorous_tech"},
+        )
+        self.assertGreaterEqual(len(generator.thread_ids), 2)
+
+    def test_parallel_caption_styles_share_same_phase_b_deadline(self):
+        generator = DeadlineRecordingCaptionGenerator()
+        deadline = time.monotonic() + 60
+
+        captions = generator.generate_all(
+            {},
+            requested_styles=["formal", "sarcastic", "humorous_tech"],
+            phase_b_deadline=deadline,
+        )
+
+        self.assertEqual(
+            set(captions),
+            {"formal", "sarcastic", "humorous_tech"},
+        )
+        self.assertEqual(generator.deadlines, [deadline, deadline, deadline])
+
     def test_extracts_object_and_ocr_topics(self):
         canonical = {
             "objects": [{"name": "car"}, {"name": "traffic light"}, {"name": "car"}],
@@ -280,6 +353,13 @@ class ValidationLoopTests(unittest.TestCase):
 
         self.assertEqual(caption, "A complete caption.")
 
+    def test_retries_caption_that_mentions_evidence_format(self):
+        generator = EvidenceLeakThenRetryCaptionGenerator()
+
+        caption = generator._generate_with_validation({}, get_style_by_key("formal"))
+
+        self.assertEqual(caption, "A kitten rests beside a tree in a sunlit forest.")
+
     def test_retries_symbol_only_caption_response(self):
         generator = SymbolOnlyThenRetryCaptionGenerator()
 
@@ -316,6 +396,58 @@ class ValidationLoopTests(unittest.TestCase):
                 "A replacement caption in the requested style.",
             ],
         )
+
+    def test_phase_b_budget_exhaustion_returns_last_failed_commentary(self):
+        validator = FakeValidator([
+            ValidationResult(2, 4, 4, "wrong tone"),
+        ])
+        generator = AlwaysFailingRevisionCaptionGenerator(
+            validator=validator,
+            revision_attempts=2,
+        )
+
+        caption = generator._generate_with_validation(
+            {},
+            get_style_by_key("sarcastic"),
+            phase_b_deadline=time.monotonic() - 1,
+        )
+
+        self.assertEqual(caption, "A cat sits in the garden.")
+        self.assertEqual(generator.revision_calls, 0)
+        self.assertEqual(generator._last_caption_validation_status, "failed_budget_exhausted")
+
+    def test_phase_b_budget_allows_revision_when_time_remains(self):
+        validator = FakeValidator([
+            ValidationResult(2, 4, 4, "wrong tone"),
+            ValidationResult(4, 4, 4),
+        ])
+        generator = FakeCaptionGenerator(validator=validator, revision_attempts=1)
+
+        caption = generator._generate_with_validation(
+            {},
+            get_style_by_key("sarcastic"),
+            phase_b_deadline=time.monotonic() + 60,
+        )
+
+        self.assertEqual(caption, "A cat sits in the garden like a tiny server monitor.")
+        self.assertEqual(generator.revision_calls, 1)
+
+    def test_phase_b_budget_exhaustion_still_falls_back_without_usable_commentary(self):
+        generator = EmptyThenFallbackCaptionGenerator()
+        canonical = {
+            "subjects": [{"name": "cars"}],
+            "actions": [{"action": "move along the road"}],
+            "environment": {"setting": "an autumn boulevard"},
+        }
+
+        caption = generator._generate_with_validation(
+            canonical,
+            get_style_by_key("formal"),
+            phase_b_deadline=time.monotonic() - 1,
+        )
+
+        self.assertEqual(caption, "Cars move along the road in an autumn boulevard.")
+        self.assertEqual(generator.retry_calls, 0)
 
     def test_keeps_retrying_when_caption_retry_is_empty(self):
         generator = EmptyThenFallbackCaptionGenerator()

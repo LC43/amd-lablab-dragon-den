@@ -556,6 +556,57 @@ def test_job_runner_records_steps(tmp_path: Path):
     assert "Fake caption generation" in messages
 
 
+def test_web_jobs_enable_interactive_pipeline_features(tmp_path: Path, monkeypatch):
+    class SyncExecutor:
+        def submit(self, fn, *args, **kwargs):
+            fn(*args, **kwargs)
+
+    class FakeDownloader:
+        def cached_path(self, url):
+            return tmp_path / "missing.mp4"
+
+    seen_config = {}
+
+    class FakePipeline:
+        def __init__(self, config, progress_callback=None):
+            seen_config["enable_frame_reactions"] = config.enable_frame_reactions
+            seen_config["emit_validation_events"] = config.emit_validation_events
+            seen_config["progress_callback"] = progress_callback is not None
+            self.downloader = FakeDownloader()
+
+        def process_task(self, task, progress=None):
+            return {"task_id": task["task_id"], "captions": {"formal": "A fake caption."}}
+
+    monkeypatch.setattr(web, "Pipeline", FakePipeline)
+    monkeypatch.setattr(web.Downloader, "validate_url", lambda url, **_kwargs: None)
+    params = web.WebParams(
+        project_root=tmp_path,
+        web_dir=tmp_path / "htdocs",
+        assets_dir=tmp_path / "assets",
+        job_dir=tmp_path / "web_jobs",
+        config_factory=lambda: web.Config(
+            cache_dir=tmp_path / "cache",
+            work_dir=tmp_path / "work",
+        ),
+    )
+    client = TestClient(web.create_app(params=params, executor=SyncExecutor()))
+
+    response = client.post(
+        "/api/jobs",
+        json={
+            "video_url": "https://example.com/video.mp4",
+            "styles": ["formal"],
+        },
+    )
+
+    assert response.status_code == 200
+    assert seen_config == {
+        "enable_frame_reactions": True,
+        "emit_validation_events": True,
+        "progress_callback": True,
+    }
+
+
 def test_job_runner_merges_partial_caption_updates(tmp_path: Path):
     class SyncExecutor:
         def submit(self, fn, *args, **kwargs):

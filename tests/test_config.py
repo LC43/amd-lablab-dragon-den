@@ -45,3 +45,20 @@ def test_frame_reaction_workers_defaults_to_bounded_max_workers():
 
 def test_local_network_videos_are_enabled_by_default():
     assert Config.from_dict({}).allow_local_network_videos is True
+
+
+def test_interactive_pipeline_features_are_disabled_by_default():
+    config = Config.from_dict({})
+
+    assert config.enable_frame_reactions is False
+    assert config.emit_validation_events is False
+
+
+def test_default_text_model_is_deepseek_not_reasoning_model(monkeypatch):
+    monkeypatch.delenv("FIREWORKS_MODEL", raising=False)
+    monkeypatch.delenv("FIREWORKS_TEXT_MODEL", raising=False)
+
+    config = Config.from_env()
+
+    assert config.llm_model == "accounts/fireworks/models/deepseek-v4-pro"
+    assert config.vision_model == "accounts/fireworks/models/kimi-k2p6"

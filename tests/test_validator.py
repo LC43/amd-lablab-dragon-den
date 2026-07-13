@@ -61,6 +61,27 @@ class CaptionValidatorTests(unittest.TestCase):
         self.assertFalse(weak_weighted.passes(4))
         self.assertTrue(strong_weighted.passes(4))
 
+    def test_local_sanity_rejects_evidence_format_leaks(self):
+        bad_captions = [
+            "The dataset comprises twelve identical instances of a kitten beside a tree.",
+            "Twelve frames of a motionless kitten beneath a tree.",
+            "The canonical JSON shows a kitten in a forest.",
+        ]
+
+        for caption in bad_captions:
+            with self.subTest(caption=caption):
+                res = self.validator.judge({}, self.style, caption)
+                self.assertFalse(res.passes(self.validator.min_score))
+                self.assertEqual(res.issue, "caption leaked prompt/evidence-format text")
+
+    def test_local_sanity_rejects_sampled_repetition_as_content(self):
+        caption = "This forest scene has 12 identical kittens, 12 trees, and 12 leaves all perfectly stationary."
+
+        res = self.validator.judge({}, self.style, caption)
+
+        self.assertFalse(res.passes(self.validator.min_score))
+        self.assertEqual(res.issue, "caption treated sampled-frame repetition as video content")
+
     def test_judge_prompt_includes_weighted_rubric_and_style_checklist(self):
         prompt = JUDGE_USER_TEMPLATE.format(
             style_key="humorous_non_tech",
