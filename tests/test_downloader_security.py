@@ -35,6 +35,20 @@ def test_validate_url_rejects_non_http_scheme():
         Downloader.validate_url("file:///etc/passwd")
 
 
+@pytest.mark.parametrize("address", ["127.0.0.1", "10.0.0.1", "169.254.1.20"])
+def test_validate_url_allows_local_addresses_when_explicitly_enabled(monkeypatch, address):
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 80))])
+
+    Downloader.validate_url("http://local.test/video.mp4", allow_local_network=True)
+
+
+def test_validate_url_still_rejects_multicast_when_local_network_is_enabled(monkeypatch):
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("224.0.0.1", 80))])
+
+    with pytest.raises(ValueError, match="disallowed"):
+        Downloader.validate_url("http://local.test/video.mp4", allow_local_network=True)
+
+
 def test_download_rejects_redirect_to_private_host(tmp_path, monkeypatch):
     downloader = Downloader(tmp_path, retries=1)
     monkeypatch.setattr(

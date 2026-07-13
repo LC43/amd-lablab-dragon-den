@@ -27,15 +27,16 @@ class Downloader:
         "video/x-ms-wmv",
     }
 
-    def __init__(self, cache_dir: Path, retries: int = 3, timeout: int = 120, max_bytes: int = MAX_BYTES, cancel_event: Event | None = None):
+    def __init__(self, cache_dir: Path, retries: int = 3, timeout: int = 120, max_bytes: int = MAX_BYTES, cancel_event: Event | None = None, allow_local_network: bool = False):
         self.cache_dir = ensure_dir(cache_dir / "downloads")
         self.retries = retries
         self.timeout = timeout
         self.max_bytes = max_bytes
         self.cancel_event = cancel_event
+        self.allow_local_network = allow_local_network
 
     @staticmethod
-    def validate_url(url: str) -> None:
+    def validate_url(url: str, allow_local_network: bool = False) -> None:
         parsed = urlparse(url)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             raise ValueError("Only HTTP(S) video URLs are allowed")
@@ -45,6 +46,8 @@ class Downloader:
             raise ValueError("Video host could not be resolved") from exc
         for address in {item[4][0] for item in addresses}:
             ip = ipaddress.ip_address(address)
+            if allow_local_network and (ip.is_loopback or ip.is_private or ip.is_link_local):
+                continue
             if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved or ip.is_unspecified or ip.is_multicast:
                 raise ValueError("Video host resolves to a disallowed network address")
 
@@ -77,7 +80,10 @@ class Downloader:
                 logger.info("Downloading [%d/%d]: %s", attempt, self.retries, url)
                 current_url = url
                 for redirect in range(self.MAX_REDIRECTS + 1):
-                    self.validate_url(current_url)
+                    if self.allow_local_network:
+                        self.validate_url(current_url, allow_local_network=True)
+                    else:
+                        self.validate_url(current_url)
                     resp = requests.get(current_url, stream=True, timeout=self.timeout, allow_redirects=False)
                     if resp.is_redirect:
                         if redirect >= self.MAX_REDIRECTS:

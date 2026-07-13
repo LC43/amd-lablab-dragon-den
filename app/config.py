@@ -66,9 +66,11 @@ class Config:
     unrepeated_topic: bool = False
 
     max_workers: int = 4
+    frame_reaction_workers: Optional[int] = None
     download_retries: int = 3
     download_timeout: int = 120
     max_download_bytes: int = 100 * 1024 * 1024
+    allow_local_network_videos: bool = True
 
     max_total_duration_sec: int = 600
     max_frames: int = 300
@@ -96,11 +98,15 @@ class Config:
                 kwargs[name] = int(env_val)
             elif isinstance(default_val, float):
                 kwargs[name] = float(env_val)
+            elif name == "frame_reaction_workers":
+                kwargs[name] = int(env_val)
             elif isinstance(default_val, Path):
                 kwargs[name] = Path(env_val)
             else:
                 kwargs[name] = env_val
         config = cls(**kwargs)
+        if config.frame_reaction_workers is None:
+            config.frame_reaction_workers = min(4, config.max_workers)
 
         fireworks_key = os.environ.get("FIREWORKS_API_KEY")
         fireworks_base_url = os.environ.get(
@@ -151,7 +157,10 @@ class Config:
                 if isinstance(config_field.default, Path):
                     val = Path(val)
                 kwargs[name] = val
-        return cls(**kwargs)
+        config = cls(**kwargs)
+        if config.frame_reaction_workers is None:
+            config.frame_reaction_workers = min(4, config.max_workers)
+        return config
 
     def to_dict(self) -> dict:
         d = {}

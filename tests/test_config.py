@@ -36,3 +36,12 @@ def test_from_dict_handles_default_factory_fields():
 
     assert config.cache_dir == Path("custom-cache")
     assert config.lora_models == {"formal": "model-a"}
+
+
+def test_frame_reaction_workers_defaults_to_bounded_max_workers():
+    assert Config.from_dict({"max_workers": 9}).frame_reaction_workers == 4
+    assert Config.from_dict({"max_workers": 2}).frame_reaction_workers == 2
+
+
+def test_local_network_videos_are_enabled_by_default():
+    assert Config.from_dict({}).allow_local_network_videos is True
